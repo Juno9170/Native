@@ -13,3 +13,4 @@ AGENTS.md
 .kimi-code/
 inference/training/data/
 inference/training/features.jsonl
+inference/training/speechocean_features.jsonl

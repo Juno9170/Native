@@ -25,11 +25,12 @@ Dev environment (Docker stack + Vite dev server on http://localhost:5173):
 ./dev.sh stop   # shut everything down
 ```
 
-Requires Docker with the NVIDIA container toolkit for GPU (falls back to CPU
-without the `deploy` section). For the production build instead:
+Requires Docker with the NVIDIA container toolkit for GPU (or use the CPU
+compose file on macOS / non-GPU hosts). For the production build instead:
 
 ```bash
-docker compose up --build
+docker compose up --build                    # GPU host
+docker compose -f docker-compose.cpu.yml up --build  # CPU host (macOS / no GPU)
 ```
 
 Open http://localhost:3000. First start downloads the wav2vec2 model

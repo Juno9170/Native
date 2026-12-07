@@ -1,0 +1,54 @@
+{
+  "train": {
+    "utterances": 2500,
+    "speakers": 125,
+    "sentence_vs_accuracy": {
+      "n": 2500,
+      "pearson_r": 0.5314,
+      "spearman_rho": 0.5632,
+      "mae": 1.2186,
+      "rmse": 1.6363
+    },
+    "sentence_vs_total": {
+      "n": 2500,
+      "pearson_r": 0.5361,
+      "spearman_rho": 0.555,
+      "mae": 1.3606,
+      "rmse": 1.7479
+    },
+    "word_level": {
+      "matched_utterances": 2500,
+      "n": 15849,
+      "pearson_r": 0.2394,
+      "spearman_rho": 0.3244,
+      "mae": 1.4562,
+      "rmse": 2.6354
+    }
+  },
+  "test": {
+    "utterances": 2500,
+    "speakers": 125,
+    "sentence_vs_accuracy": {
+      "n": 2500,
+      "pearson_r": 0.4802,
+      "spearman_rho": 0.5139,
+      "mae": 1.2254,
+      "rmse": 1.6367
+    },
+    "sentence_vs_total": {
+      "n": 2500,
+      "pearson_r": 0.497,
+      "spearman_rho": 0.5267,
+      "mae": 1.33,
+      "rmse": 1.7235
+    },
+    "word_level": {
+      "matched_utterances": 2500,
+      "n": 15967,
+      "pearson_r": 0.2235,
+      "spearman_rho": 0.2889,
+      "mae": 1.4686,
+      "rmse": 2.6908
+    }
+  }
+}

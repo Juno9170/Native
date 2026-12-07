@@ -1,0 +1,57 @@
+{
+  "labels": [
+    "near-native",
+    "moderate",
+    "strong-accent"
+  ],
+  "best_epoch": 5,
+  "val_macro_f1": 0.6865,
+  "test_utterances": {
+    "n": 2500,
+    "accuracy": 0.5604,
+    "macro_f1": 0.5543,
+    "brier_score": 0.5909,
+    "expected_score_pearson": 0.5512,
+    "confusion_matrix": [
+      [
+        524,
+        214,
+        29
+      ],
+      [
+        448,
+        644,
+        251
+      ],
+      [
+        18,
+        139,
+        233
+      ]
+    ]
+  },
+  "test_speaker_passages": {
+    "n": 125,
+    "accuracy": 0.84,
+    "macro_f1": 0.6538,
+    "brier_score": 0.2703,
+    "expected_score_pearson": 0.7868,
+    "confusion_matrix": [
+      [
+        2,
+        10,
+        0
+      ],
+      [
+        1,
+        85,
+        3
+      ],
+      [
+        0,
+        6,
+        18
+      ]
+    ]
+  }
+}
