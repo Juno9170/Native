@@ -29,6 +29,9 @@ import torch
 import torch.nn as nn
 
 CHECKPOINT_PATH = os.environ.get("ACCENT_CHECKPOINT", "/training/checkpoints/accent.pt")
+PROFICIENCY_CHECKPOINT_PATH = os.environ.get(
+    "PROFICIENCY_CHECKPOINT", "/training/checkpoints/proficiency.pt"
+)
 
 PAD, UNK = 0, 1
 MAX_LEN = 512
@@ -70,9 +73,17 @@ class AccentNet(nn.Module):
         # ids: (B, T) padded with PAD; scalars: (B, N_SCALARS). Returns
         # class logits (B, C).
         mask = ids == PAD  # True = ignore
+        # Guard against all-PAD rows (zero deviation tokens): TransformerEncoder
+        # produces NaN when every key in src_key_padding_mask is True. Unmask
+        # position 0 for those rows, then zero them out via `keep` below.
+        no_tok = mask.all(dim=1)
+        safe_mask = mask
+        if no_tok.any():
+            safe_mask = mask.clone()
+            safe_mask[no_tok, 0] = False
         pos = torch.arange(ids.size(1), device=ids.device).clamp(max=MAX_LEN - 1)
         x = self.embed(ids) + self.pos(pos)
-        x = self.encoder(x, src_key_padding_mask=mask)
+        x = self.encoder(x, src_key_padding_mask=safe_mask)
         # Masked mean pool.
         keep = (~mask).unsqueeze(-1).float()
         x = (x * keep).sum(dim=1) / keep.sum(dim=1).clamp(min=1.0)
@@ -80,21 +91,44 @@ class AccentNet(nn.Module):
         return self.head(self.dropout(self.norm(x)))
 
 
-def pairs_to_tokens(pairs, expected, actual, alts, positional_cost) -> list[str]:
-    """Alignment pairs -> deviation tokens. positional_cost(e, a_tok) is
-    scoring._positional_cost; passed in so training and runtime share the
-    exact format produced by extract_features.py."""
-    tokens = []
+def compute_deviation_features(
+    pairs: list[tuple[int | None, int | None]],
+    expected: list[str],
+    actual: list[str],
+    alts: dict[int, list[str]],
+    positional_cost,
+) -> tuple[list[str], float, float, float]:
+    """Convert DP alignment pairs into deviation tokens (M:/S:/D:/I:) and
+    global summary stats (mean_dev, frac_ins, frac_del)."""
+    tokens: list[str] = []
+    costs: list[float] = []
+    n_ins = n_del = 0
     for e, a in pairs:
         if e is not None and a is not None:
-            if positional_cost(e, expected, alts, actual[a]) == 0.0:
+            c = positional_cost(e, expected, alts, actual[a])
+            costs.append(c)
+            if c == 0.0:
                 tokens.append(f"M:{expected[e]}")
             else:
                 tokens.append(f"S:{expected[e]}>{actual[a]}")
         elif e is not None:
+            n_del += 1
             tokens.append(f"D:{expected[e]}")
         else:
+            n_ins += 1
             tokens.append(f"I:{actual[a]}")
+    n = max(len(pairs), 1)
+    mean_dev = sum(costs) / len(costs) if costs else 1.0
+    return tokens, mean_dev, n_ins / n, n_del / n
+
+
+def pairs_to_tokens(pairs, expected, actual, alts, positional_cost) -> list[str]:
+    """Alignment pairs -> deviation tokens. positional_cost(e, a_tok) is
+    scoring._positional_cost; passed in so training and runtime share the
+    exact format produced by extract_features.py."""
+    tokens, _, _, _ = compute_deviation_features(
+        pairs, expected, actual, alts, positional_cost
+    )
     return tokens
 
 
@@ -161,8 +195,57 @@ class Classifier:
         }
 
 
+_PROFICIENCY_TO_STRENGTH = {
+    "near-native": ("mild", 0.0),
+    "moderate": ("moderate", 0.5),
+    "strong-accent": ("strong", 1.0),
+}
+
+
+class ProficiencyClassifier:
+    """Supervised nativeness / accent-strength Transformer trained on
+    speechocean762 expert ratings."""
+
+    def __init__(self, path: str):
+        ckpt = torch.load(path, map_location="cpu", weights_only=False)
+        self.vocab: dict[str, int] = ckpt["vocab"]
+        self.labels: list[str] = ckpt["labels"]
+        cfg = ckpt["config"]
+        self.model = AccentNet(len(self.vocab), len(self.labels), **cfg)
+        self.model.load_state_dict(ckpt["state_dict"])
+        self.model.eval()
+
+    @torch.no_grad()
+    def classify_tokens(
+        self, tokens: list[str], mean_dev: float, frac_ins: float, frac_del: float
+    ) -> dict:
+        ids = torch.tensor([encode(tokens, self.vocab)])
+        scalars = torch.tensor([scalar_features(tokens, mean_dev, frac_ins, frac_del)])
+        probs = torch.softmax(self.model(ids, scalars), dim=-1)[0]
+        prob_map = {
+            label: round(float(probs[i]), 4) for i, label in enumerate(self.labels)
+        }
+        top_idx = int(probs.argmax().item())
+        top_label = self.labels[top_idx]
+        strength_level, _ = _PROFICIENCY_TO_STRENGTH.get(top_label, ("moderate", 0.5))
+        # Expected severity score across the ordered tiers in 0..1.
+        severity = sum(
+            float(probs[i]) * _PROFICIENCY_TO_STRENGTH.get(label, ("moderate", 0.5))[1]
+            for i, label in enumerate(self.labels)
+        )
+        return {
+            "strength": {"level": strength_level, "score": round(severity, 3)},
+            "proficiency": {
+                "level": top_label,
+                "confidence": round(float(probs[top_idx]), 4),
+                "probabilities": prob_map,
+            },
+        }
+
+
 _lock = threading.Lock()
 _classifier: Classifier | None = None
+_proficiency_classifier: ProficiencyClassifier | None = None
 
 
 def get_classifier() -> Classifier | None:
@@ -172,3 +255,14 @@ def get_classifier() -> Classifier | None:
         if _classifier is None and os.path.exists(CHECKPOINT_PATH):
             _classifier = Classifier(CHECKPOINT_PATH)
     return _classifier
+
+
+def get_proficiency_classifier() -> ProficiencyClassifier | None:
+    """Lazy-load the speechocean762 proficiency checkpoint if present."""
+    global _proficiency_classifier
+    with _lock:
+        if _proficiency_classifier is None and os.path.exists(
+            PROFICIENCY_CHECKPOINT_PATH
+        ):
+            _proficiency_classifier = ProficiencyClassifier(PROFICIENCY_CHECKPOINT_PATH)
+    return _proficiency_classifier

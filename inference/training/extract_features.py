@@ -32,7 +32,7 @@ import sys
 import pandas as pd
 
 sys.path.insert(0, "/app")
-from app import scoring, transcribe  # noqa: E402
+from app import accent, scoring, transcribe  # noqa: E402
 
 DATA_DIR = "/training/data"
 OUT_PATH = "/training/features.jsonl"
@@ -72,25 +72,9 @@ def decode_pcm16(audio_bytes: bytes) -> bytes:
 def deviation_tokens(expected, actual, alts):
     """Alignment -> deviation token sequence + deviation/gap stats."""
     pairs = scoring._align(expected, actual, alts, del_cost=1.0)
-    tokens, costs = [], []
-    n_ins = n_del = 0
-    for e, a in pairs:
-        if e is not None and a is not None:
-            c = scoring._positional_cost(e, expected, alts, actual[a])
-            costs.append(c)
-            if c == 0.0:
-                tokens.append(f"M:{expected[e]}")
-            else:
-                tokens.append(f"S:{expected[e]}>{actual[a]}")
-        elif e is not None:
-            n_del += 1
-            tokens.append(f"D:{expected[e]}")
-        else:
-            n_ins += 1
-            tokens.append(f"I:{actual[a]}")
-    n = max(len(pairs), 1)
-    mean_dev = sum(costs) / len(costs) if costs else 1.0
-    return tokens, mean_dev, n_ins / n, n_del / n
+    return accent.compute_deviation_features(
+        pairs, expected, actual, alts, scoring._positional_cost
+    )
 
 
 def main() -> None:
