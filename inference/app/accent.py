@@ -159,6 +159,24 @@ _PROFICIENCY_TO_STRENGTH = {
     "strong-accent": ("strong", 1.0),
 }
 
+# Expected speechocean762 accuracy (0..10) per tier. These are the same centers
+# train_proficiency.py uses to evaluate the expected score against human
+# ratings (Pearson 0.55 per utterance, 0.79 per speaker passage).
+_TIER_ACCURACY_CENTERS = {
+    "near-native": 9.5,
+    "moderate": 7.8,
+    "strong-accent": 5.0,
+}
+
+
+def accuracy_to_tier(acc: float) -> str:
+    """Same thresholds as train_proficiency.accuracy_to_label."""
+    if acc >= 9.0:
+        return "near-native"
+    if acc >= 7.0:
+        return "moderate"
+    return "strong-accent"
+
 
 class ProficiencyClassifier:
     """Supervised Mandarin-accent-strength Transformer trained on
@@ -191,7 +209,19 @@ class ProficiencyClassifier:
             float(probs[i]) * _PROFICIENCY_TO_STRENGTH.get(label, ("moderate", 0.5))[1]
             for i, label in enumerate(self.labels)
         )
+        # Predicted speechocean762-style accuracy rating, 0..10: probability-
+        # weighted tier centers. The tier label is derived from this number so
+        # the two never disagree on screen.
+        rating = sum(
+            float(probs[i]) * _TIER_ACCURACY_CENTERS.get(label, 7.8)
+            for i, label in enumerate(self.labels)
+        )
         return {
+            "rating": {
+                "score": round(rating, 1),
+                "outOf": 10,
+                "tier": accuracy_to_tier(rating),
+            },
             "strength": {"level": strength_level, "score": round(severity, 3)},
             "proficiency": {
                 "level": top_label,
