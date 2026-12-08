@@ -37,6 +37,12 @@ type ScoreResponse struct {
 // AccentResult mirrors POST /classify-accent on the inference service: how
 // strong the (assumed Mandarin) accent is. No accent type is predicted.
 type AccentResult struct {
+	// Rating is the predicted speechocean762-style accuracy (0..10) and its tier.
+	Rating struct {
+		Score float64 `json:"score"`
+		OutOf int     `json:"outOf"`
+		Tier  string  `json:"tier"`
+	} `json:"rating"`
 	Strength struct {
 		Level string  `json:"level"`
 		Score float64 `json:"score"`

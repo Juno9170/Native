@@ -17,7 +17,14 @@ export default function Results({ result, onReset }) {
     <section className="card results">
       <h2 className="results-title">Your results</h2>
 
-      <Gauge score={result.score ?? 0} />
+      <Gauge score={result.score ?? 0} rating={result.accent?.rating} />
+      {result.accent?.rating && (
+        <p className="legend">
+          Rating predicted from your phoneme deviations, on the scale expert
+          raters used for Mandarin speakers (SpeechOcean762). Alignment
+          similarity to the reference: {Math.round((result.score ?? 0) * 100)}%.
+        </p>
+      )}
 
       {result.accent && (
         <div className="accent-card">

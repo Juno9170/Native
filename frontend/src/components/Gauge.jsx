@@ -1,9 +1,16 @@
-// Semicircular gauge for the overall score (0..1).
-export default function Gauge({ score }) {
-  const pct = Math.round(score * 100);
-  const color = score >= 0.8 ? 'var(--olive)' : score >= 0.5 ? 'var(--rust)' : 'var(--saddle)';
+// Semicircular gauge. With a `rating` ({score, outOf, tier}) it shows a
+// speechocean762-style accuracy such as 9.2/10; otherwise it falls back to the
+// alignment similarity (0..1) as a percentage.
+export default function Gauge({ score, rating }) {
+  const frac = rating ? rating.score / (rating.outOf || 10) : score;
+  const color = frac >= 0.9 ? 'var(--olive)' : frac >= 0.7 ? 'var(--rust)' : 'var(--saddle)';
+  const label = rating
+    ? `Predicted pronunciation accuracy ${rating.score.toFixed(1)} out of ${rating.outOf}, ${rating.tier}`
+    : `Overall score ${Math.round(score * 100)} percent`;
+  const fill = Math.max(0, Math.min(1, frac)) * 100;
   return (
-    <div className="gauge" role="img" aria-label={`Overall score ${pct} percent`}>
+    <>
+    <div className="gauge" role="img" aria-label={label}>
       <svg viewBox="0 0 200 112" className="gauge-svg">
         <path
           d="M 14 100 A 86 86 0 0 1 186 100"
@@ -19,14 +26,16 @@ export default function Gauge({ score }) {
           strokeWidth="16"
           strokeLinecap="round"
           pathLength="100"
-          strokeDasharray={`${pct} 100`}
+          strokeDasharray={`${fill} 100`}
           className="gauge-arc"
         />
       </svg>
       <div className="gauge-number" style={{ color }}>
-        {pct}
-        <span className="gauge-pct">%</span>
+        {rating ? rating.score.toFixed(1) : Math.round(score * 100)}
+        <span className="gauge-pct">{rating ? `/${rating.outOf}` : '%'}</span>
       </div>
     </div>
+    {rating && <div className="gauge-tier" style={{ color }}>{rating.tier}</div>}
+    </>
   );
 }
