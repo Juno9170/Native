@@ -39,6 +39,7 @@ reports ok.
 
 ## Roadmap
 
-- [ ] Accent type & strength classifier over transcribed phoneme sequences
-      (custom lightweight model; training data: CommonVoice accent labels).
+- [x] Mandarin-accent strength estimate over transcribed phoneme sequences
+      (custom lightweight model; training data: speechocean762, which is
+      Mandarin-only, so accent *type* is not predicted).
 - [ ] More target dialects beyond General American.

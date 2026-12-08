@@ -25,7 +25,7 @@ services:
       - "9000"
     volumes:
       - hf-cache:/root/.cache/huggingface
-      # Training assets (SAA dataset, accent-classifier checkpoint). The
+      # Training assets (speechocean762 features, proficiency checkpoint). The
       # /classify-accent endpoint is disabled when no checkpoint exists here.
       - ./inference/training:/training
     healthcheck:

@@ -34,14 +34,17 @@ type ScoreResponse struct {
 	Words       []WordResult `json:"words"`
 }
 
-// AccentResult mirrors POST /classify-accent on the inference service.
+// AccentResult mirrors POST /classify-accent on the inference service: how
+// strong the (assumed Mandarin) accent is. No accent type is predicted.
 type AccentResult struct {
-	Accent     string  `json:"accent"`
-	Confidence float64 `json:"confidence"`
-	Strength   struct {
+	Strength struct {
 		Level string  `json:"level"`
 		Score float64 `json:"score"`
 	} `json:"strength"`
+	Proficiency struct {
+		Level      string  `json:"level"`
+		Confidence float64 `json:"confidence"`
+	} `json:"proficiency"`
 }
 
 // Client calls the inference service over HTTP.
