@@ -86,18 +86,15 @@ class TestAccentAndScoring(unittest.TestCase):
         self.assertEqual(len(merged["tokens"]), 4)
 
     def test_checkpoints_and_endpoints(self) -> None:
-        if not (
-            os.path.exists(accent.CHECKPOINT_PATH)
-            and os.path.exists(accent.PROFICIENCY_CHECKPOINT_PATH)
-        ):
-            self.skipTest("trained checkpoints not present")
+        if not os.path.exists(accent.PROFICIENCY_CHECKPOINT_PATH):
+            self.skipTest("trained checkpoint not present")
 
         req = main.ScoreRequest(
             text="Please call Stella and ask her to bring these things with her from the store.",
             actualIpa="p l iː z k ɔː l s t ɛ l ə æ n d æ s k h ɜː t ə b ɹ ɪ ŋ ð iː z θ ɪ ŋ z w ɪ θ h ɜː f ɹ ʌ m ð ə s t ɔː ɹ",
         )
         accent_res = main.classify_accent_ep(req)
-        self.assertIn("accent", accent_res)
+        self.assertNotIn("accent", accent_res)
         self.assertIn("strength", accent_res)
         self.assertIn(accent_res["strength"]["level"], ("mild", "moderate", "strong"))
         self.assertGreaterEqual(accent_res["strength"]["score"], 0.0)

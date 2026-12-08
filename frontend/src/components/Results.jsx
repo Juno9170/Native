@@ -21,15 +21,16 @@ export default function Results({ result, onReset }) {
 
       {result.accent && (
         <div className="accent-card">
-          <h3>Accent</h3>
+          <h3>Mandarin accent strength</h3>
           <p className="accent-line">
-            <span className="accent-name">{result.accent.accent}</span>
+            <span className="accent-name">
+              {result.accent.strength?.level ?? '—'}
+            </span>
             <span className="accent-meta">
-              {Math.round((result.accent.confidence ?? 0) * 100)}% match ·{' '}
-              {result.accent.strength?.level ?? '—'} accent
+              {Math.round((result.accent.strength?.score ?? 0) * 100)}% accent strength
             </span>
           </p>
-          <div className="accent-meter" title="accent strength">
+          <div className="accent-meter" title="Mandarin accent strength">
             <div
               className={`accent-meter-fill ${result.accent.strength?.level ?? ''}`}
               style={{ width: `${Math.round((result.accent.strength?.score ?? 0) * 100)}%` }}
