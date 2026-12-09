@@ -1,57 +1,124 @@
 {
-  "labels": [
-    "near-native",
-    "moderate",
-    "strong-accent"
-  ],
-  "best_epoch": 5,
-  "val_macro_f1": 0.6865,
-  "test_utterances": {
-    "n": 2500,
-    "accuracy": 0.5604,
-    "macro_f1": 0.5543,
-    "brier_score": 0.5909,
-    "expected_score_pearson": 0.5512,
-    "confusion_matrix": [
-      [
-        524,
-        214,
-        29
-      ],
-      [
-        448,
-        644,
-        251
-      ],
-      [
-        18,
-        139,
-        233
-      ]
-    ]
+  "clean": {
+    "speechocean_utterances": {
+      "n": 2500,
+      "pearson": 0.5988,
+      "spearman": 0.5811,
+      "mae": 1.0596,
+      "tier_accuracy": 0.59,
+      "tier_macro_f1": 0.5816,
+      "majority_baseline": 0.5372,
+      "dp_score_pearson": 0.4751
+    },
+    "speechocean_passages": {
+      "n": 125,
+      "pearson": 0.85,
+      "spearman": 0.8777,
+      "mae": 0.4891,
+      "tier_accuracy": 0.832,
+      "tier_macro_f1": 0.744,
+      "majority_baseline": 0.712,
+      "dp_score_pearson": 0.7995
+    },
+    "learner_false_near_native": 0.2112,
+    "natives": {
+      "tts": {
+        "n": 552,
+        "share_ge_9": 0.9475,
+        "mean_rating": 9.776
+      },
+      "librispeech": {
+        "n": 910,
+        "share_ge_9": 0.9714,
+        "mean_rating": 9.819
+      },
+      "saa": {
+        "n": 116,
+        "share_ge_9": 0.9914,
+        "mean_rating": 9.974
+      }
+    }
   },
-  "test_speaker_passages": {
-    "n": 125,
-    "accuracy": 0.84,
-    "macro_f1": 0.6538,
-    "brier_score": 0.2703,
-    "expected_score_pearson": 0.7868,
-    "confusion_matrix": [
-      [
-        2,
-        10,
-        0
-      ],
-      [
-        1,
-        85,
-        3
-      ],
-      [
-        0,
-        6,
-        18
-      ]
-    ]
+  "augmented": {
+    "speechocean_utterances": {
+      "n": 5000,
+      "pearson": 0.5694,
+      "spearman": 0.5557,
+      "mae": 1.0849,
+      "tier_accuracy": 0.5638,
+      "tier_macro_f1": 0.5525,
+      "majority_baseline": 0.5372,
+      "dp_score_pearson": 0.4405
+    },
+    "speechocean_passages": {
+      "n": 250,
+      "pearson": 0.8466,
+      "spearman": 0.8627,
+      "mae": 0.4695,
+      "tier_accuracy": 0.86,
+      "tier_macro_f1": 0.7854,
+      "majority_baseline": 0.712,
+      "dp_score_pearson": 0.7898
+    },
+    "learner_false_near_native": 0.2106,
+    "natives": {
+      "tts": {
+        "n": 1104,
+        "share_ge_9": 0.913,
+        "mean_rating": 9.685
+      },
+      "librispeech": {
+        "n": 1820,
+        "share_ge_9": 0.9489,
+        "mean_rating": 9.775
+      },
+      "saa": {
+        "n": 232,
+        "share_ge_9": 0.9914,
+        "mean_rating": 9.986
+      }
+    }
+  },
+  "length_curve": {
+    "10": {
+      "n_learner": 1421,
+      "n_native": 352,
+      "mae": 1.044,
+      "native_share_ge_9": 0.929
+    },
+    "20": {
+      "n_learner": 1070,
+      "n_native": 594,
+      "mae": 1.0774,
+      "native_share_ge_9": 0.963
+    },
+    "40": {
+      "n_learner": 9,
+      "n_native": 438,
+      "mae": 1.4086,
+      "native_share_ge_9": 0.9817
+    },
+    "80": {
+      "n_learner": 0,
+      "n_native": 145,
+      "mae": 0.0,
+      "native_share_ge_9": 1.0
+    },
+    "160": {
+      "n_learner": 125,
+      "n_native": 49,
+      "mae": 0.4891,
+      "native_share_ge_9": 0.9796
+    }
+  },
+  "min_phonemes": 10,
+  "pass_bar": {
+    "utterance_pearson_gt_0.55": true,
+    "utterance_pearson_gt_dp_score": true,
+    "passage_pearson_ge_0.79": true,
+    "augmented_within_0.05": true,
+    "natives_tts_ge_9_share_ge_0.85": true,
+    "natives_librispeech_ge_9_share_ge_0.85": true,
+    "natives_saa_ge_9_share_ge_0.85": true
   }
 }

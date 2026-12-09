@@ -14,3 +14,10 @@ AGENTS.md
 inference/training/data/
 inference/training/features.jsonl
 inference/training/speechocean_features.jsonl
+
+# Superpowers plan workspaces
+.superpowers/
+
+# Training-derived data and TTS voices
+inference/training/derived/
+inference/training/voices/

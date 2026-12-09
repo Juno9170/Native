@@ -1,0 +1,13 @@
+# Training / test override: live-mount app code, tests and datasets.
+#   docker compose -f docker-compose.yml -f docker-compose.train.yml run --rm --no-deps inference <cmd>
+services:
+  inference:
+    environment:
+      # Training-only deps (piper-tts) installed once into the mounted training dir:
+      #   pip install --target /training/derived/pydeps -r /training/requirements-train.txt
+      PYTHONPATH: /training/derived/pydeps
+    volumes:
+      - ./inference/app:/app/app
+      - ./inference/tests:/tests
+      - ../speechocean762:/speechocean762:ro
+      - ../LibriSpeech:/librispeech:ro

@@ -71,44 +71,80 @@ extraction and training scripts, and its `accent.pt` checkpoint were removed.
 
 ### Features and runtime
 
-[`inference/app/accent.py`](inference/app/accent.py) aligns the recognized IPA
-with the passage's expected IPA and builds deviation tokens: substitutions
-(`S:`), deletions (`D:`), and insertions (`I:`); exact matches (`M:`) are
-dropped. Four summary values are added: mean phoneme deviation, insertion
-fraction, deletion fraction, and substitution fraction. A small two-layer
-transformer encoder over these features feeds the proficiency head below.
-`/classify-accent` returns only `strength` and `proficiency`; there is no
-accent label or "match" percentage.
+[`inference/app/accent.py`](inference/app/accent.py) (`extract_features`)
+aligns the recognized IPA with the passage's expected IPA **over the reached
+region only** (the same fitting alignment the scorer uses), so stopping early
+is not read as deleting the unread words. It emits deviation tokens
+(`S:e>a`, `D:`, `I:`; matches are kept as `M:` for context) and seven scalars:
+mean phoneme deviation, insertion/deletion/substitution fractions, the DP
+score, the deviation rate and log length. Training and the live service call
+the same function, and training transcripts use the runtime's denoise setting.
 
-## Proficiency model and evaluation
+`/classify-accent` and `/proficiency` both return `{rating, strength}`:
+`rating.score` is 0–10 (one decimal), `rating.tier` is derived from it
+(≥ 9.0 near-native, ≥ 7.0 moderate, else strong-accent) and
+`strength.score = (10 − rating) / 5`, clamped to 0–1. Every field comes from
+the one rounded rating, so the UI can no longer disagree with itself.
+`/classify-accent` rejects recordings shorter than the model's calibrated
+`min_phonemes` (currently 10).
 
-The separate proficiency model is trained by
+## Proficiency model (v2) and evaluation
+
 [`inference/training/train_proficiency.py`](inference/training/train_proficiency.py)
-on **SpeechOcean762** expert ratings. It predicts three pronunciation tiers:
+trains a **regressor** of the 0–10 SpeechOcean762 accuracy score (v1 was a
+3-tier classifier). The model (`RatingEnsemble` in `accent.py`) averages
+3 seeds of a small transformer: a factorised token embedding
+(type + expected phone + actual phone + distance) with position embedding,
+2 pre-norm encoder layers, attention pooling, concatenated with the
+layer-normed scalars, then an MLP with output `10·sigmoid`. Huber loss.
 
-- `near-native`: mean expert accuracy at least 9/10
-- `moderate`: at least 7/10 and below 9/10
-- `strong-accent`: below 7/10
+### Data
 
-Training uses speaker-level train/validation separation and preserves the
-corpus's disjoint test speakers. In addition to individual utterances, training
-creates multi-utterance samples per speaker. The saved
-[`proficiency_eval.json`](inference/training/proficiency_eval.json) reports:
+[`inference/training/build_dataset.py`](inference/training/build_dataset.py)
+transcribes every clip once (cached in `derived/transcripts.jsonl`) and then
+computes features. Every clip gets 1 clean and 2 augmented variants (noise
+5–30 dB SNR, reverb, laptop-mic band-limit, gain, Opus/MP3 round-trip, ±10%
+tempo; [`augment.py`](inference/training/augment.py)) so the model is robust to
+real microphones.
 
-| Evaluation set | Samples | Accuracy | Macro-F1 | Expected score vs. human accuracy (Pearson) |
-| --- | ---: | ---: | ---: | ---: |
-| Held-out test utterances | 2,500 | 0.5604 | 0.5543 | 0.5512 |
-| Concatenated test-speaker passages | 125 | 0.8400 | 0.6538 | 0.7868 |
+| Source | Role | Clips | Label |
+| --- | --- | ---: | --- |
+| SpeechOcean762 | Mandarin learners | 5,000 | expert accuracy 0–10 |
+| Piper TTS (16 en_US voices) | native anchor, same texts as learners | 4,240 | 10 |
+| LibriSpeech dev/test-clean (4–25 words) | native read speech | 3,782 | 10 |
+| Speech Accent Archive (native English) | native paragraphs | 576 | 10 |
 
-The utterance-level Brier score is `0.5909`; the passage-level Brier score is
-`0.2703`. The stronger passage result is based on longer, aggregated speech and
-should not be assumed to predict the accuracy of a short user recording.
+Natives are weighted so their total weight equals the learners'. Splits are by
+speaker (SpeechOcean's official test speakers; held-out speakers and TTS voices
+for the native sources), and passages are built for **all** sources so length
+is not a shortcut.
 
-This model is the sole source of the accent-strength result. Its tiers map to
-`mild` / `moderate` / `strong`, and the 0–1 strength score is the
-probability-weighted expected severity across tiers (0 = near-native,
-1 = strong accent). The results UI displays this alongside the pronunciation
-score.
+### Results (held-out speakers, [`proficiency_eval.json`](inference/training/proficiency_eval.json))
+
+| Metric | v1 | v2 clean | v2 augmented |
+| --- | ---: | ---: | ---: |
+| Learner utterances: Pearson vs. experts | 0.551 | **0.599** | 0.569 |
+| Learner utterances: MAE (0–10) | – | 1.06 | 1.08 |
+| Learner utterances: tier accuracy | 0.560 | 0.590 | 0.564 |
+| Learner passages: Pearson | 0.787 | **0.850** | 0.847 |
+| Learner passages: tier accuracy | 0.840 | 0.832 | 0.860 |
+| Native TTS rated ≥ 9 | – | 94.8% | 91.3% |
+| Native LibriSpeech rated ≥ 9 | – | 97.1% | 94.9% |
+| Native SAA rated ≥ 9 | – | 99.1% | 99.1% |
+
+The raw DP-score baseline reaches Pearson 0.475 (utterances) / 0.800
+(passages), so the model adds real signal. All pass-bar checks hold
+(utterance Pearson > 0.55 and > DP score; passage ≥ 0.79; augmented within
+0.05 of clean; every native source ≥ 85% at ≥ 9).
+Known weakness: about 21% of learner utterances whose experts scored below 9
+are still rated ≥ 9. Short utterances are noisy; longer passages are reliable.
+
+Reproduce (training container, see `docker-compose.train.yml`):
+
+```bash
+python /training/build_dataset.py            # transcripts + features
+python /training/train_proficiency.py        # defaults: 3 seeds x 40 epochs
+```
 
 ## Model-related changes recorded in Git
 

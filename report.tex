@@ -54,11 +54,11 @@ The task is not simply to recognize words. A conventional speech recognizer may 
 
 \section{Objectives and Related Work}
 
-Our objectives were to generate a General American phoneme reference from text, infer phoneme-level output from speech, align expected and observed phonemes, derive word-level scores, and deliver an interactive demonstration. The proposal also envisioned accent feedback. The implemented system extends the initial scorer with a separate proficiency classifier trained against expert ratings.
+Our objectives were to generate a General American phoneme reference from text, infer phoneme-level output from speech, align expected and observed phonemes, derive word-level scores, and deliver an interactive demonstration. The proposal also envisioned accent feedback. The implemented system extends the initial scorer with a separate model that rates Mandarin-accent strength on a 0--10 scale, trained against expert ratings and anchored with native-speaker recordings.
 
-Native builds on self-supervised speech representation learning and a pretrained Wav2Vec2 model fine-tuned to emit phonemes in an eSpeak-style inventory (Baevski et al., 2020; Meta AI, n.d.). For comparing phonemes, PanPhon represents IPA segments through articulatory feature vectors, allowing a substitution between similar sounds to cost less than a substitution between dissimilar sounds (Mortensen et al., 2016). Dynamic-programming edit alignment is a standard way to match sequences in the presence of insertions, deletions, and substitutions. For classification over a sequence of deviations, we use a small Transformer encoder, an attention-based architecture introduced by Vaswani et al.\ (2017).
+Native builds on self-supervised speech representation learning and a pretrained Wav2Vec2 model fine-tuned to emit phonemes in an eSpeak-style inventory (Baevski et al., 2020; Meta AI, n.d.). For comparing phonemes, PanPhon represents IPA segments through articulatory feature vectors, allowing a substitution between similar sounds to cost less than a substitution between dissimilar sounds (Mortensen et al., 2016). Dynamic-programming edit alignment is a standard way to match sequences in the presence of insertions, deletions, and substitutions. For regression over a sequence of deviations, we use a small Transformer encoder, an attention-based architecture introduced by Vaswani et al.\ (2017).
 
-Two public speech resources serve different purposes. The Speech Accent Archive (SAA) contains speakers reading a common English passage, making it possible to explore accent-related phoneme-deviation patterns under shared text (Singer, n.d.). SpeechOcean762 provides non-native English recordings with expert pronunciation ratings, which we use to evaluate the scorer and train a proficiency-tier model (Zhang et al., 2021). Our contribution is an integrated, interactive pipeline combining pretrained phoneme recognition, interpretable alignment, scoring, and optional classification; we do not claim that the acoustic model or feature-edit distance is new.
+Several public speech resources serve different purposes. SpeechOcean762 provides English recordings by Mandarin-speaking learners with expert pronunciation ratings, which we use to evaluate the scorer and train the accent-strength model (Zhang et al., 2021). Native-speaker anchors come from three sources: LibriSpeech read audiobook speech (Panayotov et al., 2015), native English speakers in the Speech Accent Archive (SAA) reading its shared paragraph (Singer, n.d.), and the Piper neural text-to-speech system reading the SpeechOcean762 training sentences (Rhasspy, n.d.). Our contribution is an integrated, interactive pipeline combining pretrained phoneme recognition, interpretable alignment, scoring, and accent-strength rating; we do not claim that the acoustic model or feature-edit distance is new.
 
 \section{Methods}
 
@@ -72,25 +72,27 @@ To compare what a learner said against the expected pronunciation, the system al
 
 Scores are normalized to 0--1 (displayed as a percentage), with 1 representing a close phoneme-sequence match. They are algorithmic similarity scores, not calibrated probabilities, automatic speech recognition (ASR) accuracy, or human grades.
 
-For Speech Accent Archive (SAA) accent classification, the pipeline converts each phoneme alignment into match, substitution, deletion, and insertion tokens and strips out the match tokens so the classifier relies on deviation patterns rather than memorizing the fixed reading passage. Combined with four summary statistics, this deviation sequence feeds a two-layer Transformer encoder trained from scratch across 29 accent labels. This module operates independently of the proficiency model.
+Because SpeechOcean762 contains only Mandarin-speaking learners, the system does not identify \emph{which} accent is spoken; it assumes a Mandarin speaker and estimates how strong the accent is. (An earlier 29-label Speech Accent Archive accent-type classifier was removed for this reason.) The accent model reuses the scorer's alignment, restricted to the region the speaker actually reached, and converts it into a token sequence: each aligned position becomes a match, substitution (with expected and recognized phonemes), deletion, or insertion token carrying its PanPhon distance. Seven summary values accompany the sequence: mean phoneme deviation, insertion, deletion, and substitution fractions, the alignment score, the deviation rate, and log length. Training and the live service call the same feature-extraction function, and training transcripts are produced with the same denoising setting the live service uses, so the model sees the same inputs in both settings.
 
-The proficiency model uses the same deviation representation, but predicts one of three tiers derived from SpeechOcean762's five-expert pronunciation accuracy: near-native (mean accuracy at least 9/10), moderate (7/10 to below 9/10), or strong-accent (below 7/10). It is also a small Transformer trained from scratch. Runtime softmax outputs are model scores; neither accent label nor ``match'' score should be interpreted as a verified nationality or a calibrated identity probability.
+The model regresses SpeechOcean762's five-expert sentence accuracy (0--10) directly. Each token is embedded as the sum of type, expected-phoneme, recognized-phoneme, distance, and position embeddings; two pre-norm Transformer encoder layers and attention pooling summarize the sequence, which is concatenated with the layer-normalized summary values and passed to a small multilayer perceptron whose output is $10\cdot\sigma(\cdot)$. It is trained from scratch with a Huber loss, and three independently seeded models are averaged at inference. The rounded rating determines every displayed field: the tier (near-native at least 9.0, moderate at least 7.0, otherwise strong-accent) and an accent-strength value $(10 - y)/5$, where $y$ is the rating, clipped to $[0, 1]$, so the interface cannot show contradictory results. The rating is a model estimate, not a verified nationality judgment or a calibrated probability.
 
 \subsection{Data and Task Environment}
 
-We use SpeechOcean762 (Zhang et al., 2021) for both held-out scorer evaluation and supervised proficiency training. Its training and test splits are of equal size and have no speakers in common. The test split has 2,500 utterances from 125 speakers. The proficiency pipeline preserves this speaker-level separation on the test split and additionally evaluates concatenated multi-utterance passages per test speaker. Because raw audio recordings and extracted feature files are omitted from the repository, reproducing these experiments requires downloading the dataset separately.
+We use SpeechOcean762 (Zhang et al., 2021) for both held-out scorer evaluation and supervised accent-model training. Its training and test splits are of equal size and have no speakers in common. The test split has 2,500 utterances from 125 speakers; we keep it untouched and hold out 15\% of training speakers (stratified by tier) for validation.
 
-To explore accent-related deviation patterns on a shared text, we draw phoneme-deviation examples from the Speech Accent Archive (SAA; Singer, n.d.). Its training pipeline filters rare classes, caps the dominant English class, applies weighted cross-entropy alongside sequence augmentation, and partitions the data using a stratified 85/15 split.
+A model trained only on learners never sees what native speech looks like, so we add native anchors labeled 10: 4,240 Piper text-to-speech clips (16 American English voices, two per SpeechOcean762 training sentence; Rhasspy, n.d.), 3,782 LibriSpeech dev-clean and test-clean utterances of 4--25 words (Panayotov et al., 2015), and 576 native-English Speech Accent Archive paragraph readings (Singer, n.d.). Native data are weighted so their total weight equals that of the 5,000 learner clips. All native sources are split by speaker (held-out speakers, or held-out voices for text-to-speech). Multi-utterance passages are built for every source, not just learners, so passage length cannot act as a shortcut for ``native.''
+
+To make the model robust to real microphones, every clip is also transcribed in two augmented copies with randomly combined background noise (white, pink, brown, or babble at 5--30~dB signal-to-noise ratio), reverberation, laptop-microphone band-limiting, gain changes, Opus or MP3 compression, and $\pm$10\% tempo changes. The same augmentation is applied to every source. Because raw audio recordings and extracted feature files are omitted from the repository, reproducing these experiments requires downloading the datasets separately.
 
 \subsection{Validation Strategy}
 
-We evaluate the pronunciation scorer by comparing its overall and word-level outputs against SpeechOcean762 expert ratings using Pearson and Spearman correlations, mean absolute error (MAE), and root mean squared error (RMSE), restricting word-level analysis to utterances whose tokens align cleanly with human word annotations. For the proficiency classifier, we report classification accuracy, macro-F1, multiclass Brier score, and the Pearson correlation between expected tier scores and human accuracy across both single utterances and concatenated speaker passages. Unit and API tests check scoring bounds, alignment behavior, and model output shapes, and the live interface demonstrates that the system works end to end. We have not yet run a controlled volunteer study or a formal phoneme error rate (PER) benchmark.
+We evaluate the pronunciation scorer by comparing its overall and word-level outputs against SpeechOcean762 expert ratings using Pearson and Spearman correlations, mean absolute error (MAE), and root mean squared error (RMSE), restricting word-level analysis to utterances whose tokens align cleanly with human word annotations. For the accent model, we report Pearson and Spearman correlation with expert accuracy, MAE, and tier accuracy and macro-F1 on held-out learner utterances and on one concatenated passage per test speaker, each on clean and augmented audio, alongside the raw alignment score as a baseline. For each native source we report the share of held-out clips rated at least 9. We set the following bar in advance: utterance Pearson above 0.55 and above the baseline, passage Pearson at least 0.79, augmented results within 0.05 of clean, and every native source at least 85\% rated near-native. A length analysis also sets the minimum number of phonemes the live service requires before rating. Unit and API tests check scoring bounds, alignment behavior, model outputs, and a 10~ms rating-latency budget, and the live interface demonstrates that the system works end to end. We have not yet run a controlled volunteer study or a formal phoneme error rate (PER) benchmark.
 
 \section{Results}
 
 \subsection{Qualitative Results}
 
-The completed application supports passages of up to 200 words, microphone recording, streamed transcription updates, live reading-position feedback, and a final results view with overall and per-word scores and expected-versus-recognized IPA. Its alignment logic explicitly accounts for partial readings and common reduced function-word pronunciations. Accent classification and proficiency feedback are optional service outputs; a classifier failure does not block the pronunciation result.
+The completed application supports passages of up to 200 words, microphone recording, streamed transcription updates, live reading-position feedback, and a final results view with overall and per-word scores and expected-versus-recognized IPA. Its alignment logic explicitly accounts for partial readings and common reduced function-word pronunciations. The accent-strength rating is an optional service output; a model failure does not block the pronunciation result. In spot checks against the live service, a native-like transcription of a test sentence was rated 9.8, a mildly accented version 8.5, and a strongly accented version 6.1, while a native reader who stopped halfway was still rated 9.8.
 
 \subsection{Quantitative Results}
 
@@ -114,23 +116,42 @@ On the saved SpeechOcean762 held-out test report, the pronunciation similarity s
     \footnotesize\textit{Note.} Scores are scaled to match the 0--10 human rating scale. MAE = mean absolute error; RMSE = root mean squared error.
 \end{table}
 
-The proficiency model's held-out results are shown in Table~\ref{tab:proficiency}. Longer speaker passages score better than isolated utterances in these experiments; passage-level results are aggregated from the same 125 held-out speakers, so they are not an independent replication or evidence that a short live sample will perform similarly.
+The accent model's held-out results on learners are shown in Table~\ref{tab:proficiency}. It outperforms both the raw alignment-score baseline and our earlier three-tier classifier, which reached Pearson 0.5512 on utterances and 0.7868 on passages. Adding noise and microphone distortion lowers utterance Pearson by only 0.03. Longer speaker passages score better than isolated utterances; passage-level results are aggregated from the same 125 held-out speakers, so they are not an independent replication or evidence that a short live sample will perform similarly.
 
 \begin{table}[htbp]
-    \caption{Proficiency Tier Classifier Held-Out Evaluation on SpeechOcean762}
+    \caption{Accent-Strength Model Held-Out Evaluation on SpeechOcean762 Learners}
     \label{tab:proficiency}
     \small
-    \begin{tabularx}{\textwidth}{@{}p{0.31\textwidth}CCCC>{\centering\arraybackslash}p{0.22\textwidth}@{}}
+    \begin{tabularx}{\textwidth}{@{}p{0.25\textwidth}CCCCCC@{}}
         \toprule
-        Evaluation Unit & Samples & Accuracy & Macro-F1 & Brier Score & Expected Score vs.\ Human Accuracy (Pearson $r$) \\
+        Evaluation Unit & $n$ & Pearson $r$ & Spearman $\rho$ & MAE & Tier Acc. & Baseline $r$ \\
         \midrule
-        Held-out test utterances           & 2,500 & 0.5604 & 0.5543 & 0.5909 & 0.5512 \\
-        Concatenated test-speaker passages & 125   & 0.8400 & 0.6538 & 0.2703 & 0.7868 \\
+        Utterances, clean       & 2,500 & 0.5988 & 0.5811 & 1.0596 & 0.5900 & 0.4751 \\
+        Utterances, augmented   & 5,000 & 0.5694 & 0.5557 & 1.0849 & 0.5638 & 0.4405 \\
+        Passages, clean         & 125   & 0.8500 & 0.8777 & 0.4891 & 0.8320 & 0.7995 \\
+        Passages, augmented     & 250   & 0.8466 & 0.8627 & 0.4695 & 0.8600 & 0.7898 \\
         \bottomrule
     \end{tabularx}
 
     \smallskip
-    \footnotesize\textit{Note.} Concatenated speaker passages aggregate utterances from the same 125 held-out test speakers.
+    \footnotesize\textit{Note.} Ratings are on the 0--10 expert scale. Baseline $r$ is the Pearson correlation of the raw alignment score. Tier macro-F1 is 0.5816 (utterances) and 0.7440 (passages) on clean audio; always predicting the majority tier gives accuracies of 0.5372 and 0.7120. Passages concatenate each held-out speaker's utterances.
+\end{table}
+
+Table~\ref{tab:natives} reports how often held-out native speech is rated near-native. Every source clears the 85\% bar on both clean and augmented audio, and every criterion set in advance is met. The length analysis set the minimum to 10 recognized phonemes.
+
+\begin{table}[htbp]
+    \caption{Held-Out Native Speech Rated Near-Native (at Least 9/10)}
+    \label{tab:natives}
+    \small
+    \begin{tabularx}{\textwidth}{@{}p{0.34\textwidth}CCCC@{}}
+        \toprule
+        Native Source & $n$ (clean) & Clean & Augmented & Mean Rating (clean) \\
+        \midrule
+        Piper text-to-speech (held-out voices) & 552 & 94.8\% & 91.3\% & 9.78 \\
+        LibriSpeech (held-out speakers)        & 910 & 97.1\% & 94.9\% & 9.82 \\
+        Speech Accent Archive (held-out speakers) & 116 & 99.1\% & 99.1\% & 9.97 \\
+        \bottomrule
+    \end{tabularx}
 \end{table}
 
 \section{Discussion}
@@ -139,9 +160,9 @@ The proficiency model's held-out results are shown in Table~\ref{tab:proficiency
 
 The system's feedback depends on two imperfect stages: a phoneme recognizer and an expected-pronunciation generator. Recognition errors, accent variation, background noise, speaking rate, and the difference between canonical eSpeak output and natural connected speech can all affect a score. A similarity percentage can look precise while remaining an imperfect proxy for human judgment. The observed word-level correlations (Pearson $r = 0.2235$, Spearman $\rho = 0.2889$) are notably weaker than utterance-level correlations; users should not treat an individual word score as a definitive assessment.
 
-Furthermore, because our quantitative validation relies on a single public dataset and a controlled reading task, generalization to spontaneous speech, varied microphones, diverse dialects, and broader age or proficiency groups remains unverified. While concatenating multiple utterances per speaker improves proficiency-tier metrics, classifying short individual utterances remains substantially more challenging. Similarly, predicted accent labels can reflect dataset biases and recognizer quirks as much as speaker pronunciation, and the interface's top-class softmax output should not be read as a calibrated confidence score. We have not yet measured the SAA accent classifier's held-out or per-class accuracy, run the proposed consenting-user and deliberate-error volunteer trials or a controlled inserted-error comparison, or benchmarked PER.
+Furthermore, because our quantitative validation relies on a single public dataset and a controlled reading task, generalization to spontaneous speech, varied microphones, diverse dialects, and broader age or proficiency groups remains unverified. While concatenating multiple utterances per speaker yields reliable ratings, rating short individual utterances remains substantially harder (MAE about one point). The model is also somewhat generous: about 21\% of learner utterances that experts rated below 9 are still rated near-native. Because it sees only the recognized phoneme sequence, it cannot hear prosodic cues such as rhythm and intonation, which are an important part of a Mandarin accent. It is trained only on Mandarin-speaking learners, so its ratings for speakers of other first languages are untested, and the native anchors are read speech (including synthetic speech) rather than conversation. The ratings can also reflect recognizer quirks as much as pronunciation, and they should not be read as calibrated confidence. We have not yet run the proposed consenting-user and deliberate-error volunteer trials or a controlled inserted-error comparison, or benchmarked PER.
 
-Future work should report PER against a suitable phoneme-labeled reference, evaluate accent classification using speaker-separated data and per-class metrics, and test word scores against human judgments with a controlled set of correctly and incorrectly pronounced words. Calibration and uncertainty estimates could help communicate when a result is unreliable. Broader dialect references, richer connected-speech variants, noise and device testing, and user studies would be needed before making claims about instructional benefit. Reporting the source data versions, extraction settings, model checkpoints, and exact splits would improve reproducibility.
+Future work should report PER against a suitable phoneme-labeled reference, add acoustic and prosodic features (for example, posterior-based goodness-of-pronunciation) to the accent model, extend training to learners with other first languages, and test word scores against human judgments with a controlled set of correctly and incorrectly pronounced words. Calibration and uncertainty estimates could help communicate when a result is unreliable. Broader dialect references, richer connected-speech variants, noise and device testing, and user studies would be needed before making claims about instructional benefit. Reporting the source data versions, extraction settings, model checkpoints, and exact splits would improve reproducibility.
 
 \subsection{Implications}
 
@@ -161,6 +182,10 @@ Baevski, A., Zhou, Y., Mohamed, A., \& Auli, M. (2020). wav2vec 2.0: A framework
 Meta AI. (n.d.). \textit{facebook/wav2vec2-lv-60-espeak-cv-ft} [Model card]. Hugging Face. \url{https://huggingface.co/facebook/wav2vec2-lv-60-espeak-cv-ft}
 
 Mortensen, D. R., Littell, P., Bharadwaj, A., Goyal, K., Livescu, K., \& Levin, M. (2016). PanPhon: A resource for mapping IPA segments to articulatory feature vectors. \textit{Proceedings of COLING 2016}, 3475--3484.
+
+Panayotov, V., Chen, G., Povey, D., \& Khudanpur, S. (2015). LibriSpeech: An ASR corpus based on public domain audio books. \textit{Proceedings of the IEEE International Conference on Acoustics, Speech and Signal Processing (ICASSP)}, 5206--5210.
+
+Rhasspy. (n.d.). \textit{Piper: A fast, local neural text to speech system} [Computer software]. GitHub. \url{https://github.com/rhasspy/piper}
 
 Singer, E. (n.d.). \textit{Speech Accent Archive}. George Mason University. \url{https://accent.gmu.edu/}
 
