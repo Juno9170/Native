@@ -17,19 +17,27 @@ export default function Results({ result, onReset }) {
     <section className="card results">
       <h2 className="results-title">Your results</h2>
 
-      <Gauge score={result.score ?? 0} />
+      <Gauge score={result.score ?? 0} rating={result.accent?.rating} />
+      {result.accent?.rating && (
+        <p className="legend">
+          Rating predicted from your phoneme deviations, on the scale expert
+          raters used for Mandarin speakers (SpeechOcean762). Alignment
+          similarity to the reference: {Math.round((result.score ?? 0) * 100)}%.
+        </p>
+      )}
 
       {result.accent && (
         <div className="accent-card">
-          <h3>Accent</h3>
+          <h3>Mandarin accent strength</h3>
           <p className="accent-line">
-            <span className="accent-name">{result.accent.accent}</span>
+            <span className="accent-name">
+              {result.accent.strength?.level ?? '—'}
+            </span>
             <span className="accent-meta">
-              {Math.round((result.accent.confidence ?? 0) * 100)}% match ·{' '}
-              {result.accent.strength?.level ?? '—'} accent
+              {Math.round((result.accent.strength?.score ?? 0) * 100)}% accent strength
             </span>
           </p>
-          <div className="accent-meter" title="accent strength">
+          <div className="accent-meter" title="Mandarin accent strength">
             <div
               className={`accent-meter-fill ${result.accent.strength?.level ?? ''}`}
               style={{ width: `${Math.round((result.accent.strength?.score ?? 0) * 100)}%` }}

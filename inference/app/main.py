@@ -85,22 +85,20 @@ def _align_request_features(
 
 @app.post("/classify-accent")
 def classify_accent_ep(req: ScoreRequest) -> dict:
-    """Accent type + strength from the deviation sequence between the
+    """Mandarin-accent strength from the deviation sequence between the
     expected IPA (espeak, from req.text) and the actual IPA (req.actualIpa).
-    Same request shape as /score. 503 until a trained checkpoint exists."""
-    clf = accent.get_classifier()
+    The app assumes a Mandarin speaker (speechocean762 is Mandarin-only), so
+    no accent type is predicted. Same request shape as /score. 503 until the
+    proficiency checkpoint exists."""
+    clf = accent.get_proficiency_classifier()
     if clf is None:
         raise HTTPException(
-            status_code=503, detail="accent classifier not trained yet"
+            status_code=503, detail="accent-strength classifier not trained yet"
         )
     tokens, mean_dev, frac_ins, frac_del = _align_request_features(
         req, min_phonemes=10
     )
-    res = clf.classify_tokens(tokens, mean_dev, frac_ins, frac_del)
-    prof_clf = accent.get_proficiency_classifier()
-    if prof_clf is not None:
-        res.update(prof_clf.classify_tokens(tokens, mean_dev, frac_ins, frac_del))
-    return res
+    return clf.classify_tokens(tokens, mean_dev, frac_ins, frac_del)
 
 
 @app.post("/proficiency")

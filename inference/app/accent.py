@@ -10,14 +10,14 @@ IPA (wav2vec2, from their speech), rendered as a deviation-token sequence:
   I:<p>     inserted spoken phoneme
 
 This is deliberately text-independent: the model learns systematic
-deviation PATTERNS (e.g. S:θ>s, D:h, I:ə), not the passage, so a model
-trained on the fixed Speech Accent Archive paragraph transfers to
-arbitrary user-typed text.
+deviation PATTERNS (e.g. S:θ>s, D:h, I:ə), not the passage, so it
+transfers to arbitrary user-typed text.
 
-Model: tiny transformer encoder over a deviation-token vocabulary (~1k),
-mean-pooled, linear head over accent classes. Trained offline by
-inference/training/train_accent.py; the checkpoint (vocab + labels +
-weights + strength calibration) lives at /training/checkpoints/accent.pt.
+Scope: every learner in the training data (speechocean762) is a Mandarin
+speaker, so the app does NOT try to identify which accent is being heard.
+It only estimates how strong the Mandarin accent is: a supervised
+transformer (trained by inference/training/train_proficiency.py) maps the
+deviation sequence to near-native / moderate / strong-accent tiers.
 When no checkpoint is present the classifier is unavailable and the
 endpoint reports 503.
 """
@@ -28,7 +28,6 @@ import threading
 import torch
 import torch.nn as nn
 
-CHECKPOINT_PATH = os.environ.get("ACCENT_CHECKPOINT", "/training/checkpoints/accent.pt")
 PROFICIENCY_CHECKPOINT_PATH = os.environ.get(
     "PROFICIENCY_CHECKPOINT", "/training/checkpoints/proficiency.pt"
 )
@@ -125,7 +124,7 @@ def compute_deviation_features(
 def pairs_to_tokens(pairs, expected, actual, alts, positional_cost) -> list[str]:
     """Alignment pairs -> deviation tokens. positional_cost(e, a_tok) is
     scoring._positional_cost; passed in so training and runtime share the
-    exact format produced by extract_features.py."""
+    exact format used by train_proficiency.py."""
     tokens, _, _, _ = compute_deviation_features(
         pairs, expected, actual, alts, positional_cost
     )
@@ -143,7 +142,7 @@ def scalar_features(
 ) -> list[float]:
     """Global sequence stats fed straight into the classifier head:
     [mean_dev, frac_ins, frac_del, frac_sub]. Identical at train time
-    (train_accent.py) and runtime (Classifier)."""
+    (train_proficiency.py) and runtime (ProficiencyClassifier)."""
     n = max(len(tokens), 1)
     frac_sub = sum(1 for t in tokens if t.startswith("S:")) / n
     return [mean_dev, frac_ins, frac_del, frac_sub]
@@ -154,57 +153,34 @@ def encode(tokens: list[str], vocab: dict[str, int]) -> list[int]:
     return ids or [PAD]
 
 
-class Classifier:
-    """Loaded checkpoint; classify() runs on CPU in <5 ms."""
-
-    def __init__(self, path: str):
-        ckpt = torch.load(path, map_location="cpu", weights_only=False)
-        self.vocab: dict[str, int] = ckpt["vocab"]
-        self.labels: list[str] = ckpt["labels"]
-        self.strength: dict = ckpt["strength"]
-        cfg = ckpt["config"]
-        self.model = AccentNet(len(self.vocab), len(self.labels), **cfg)
-        self.model.load_state_dict(ckpt["state_dict"])
-        self.model.eval()
-
-    @torch.no_grad()
-    def classify_tokens(
-        self, tokens: list[str], mean_dev: float, frac_ins: float, frac_del: float
-    ) -> dict:
-        ids = torch.tensor([encode(tokens, self.vocab)])
-        scalars = torch.tensor([scalar_features(tokens, mean_dev, frac_ins, frac_del)])
-        probs = torch.softmax(self.model(ids, scalars), dim=-1)[0]
-        top = probs.topk(min(3, len(self.labels)))
-        alts = [
-            {"accent": self.labels[i], "p": round(float(probs[i]), 4)}
-            for i in top.indices
-        ]
-        # Strength scalar: substitution cost plus gap rate, bucketed against
-        # the training-time native/non-native distributions.
-        s = mean_dev + 0.5 * (frac_ins + frac_del)
-        mild_max, strong_min = self.strength["mild_max"], self.strength["strong_min"]
-        level = "mild" if s <= mild_max else "strong" if s >= strong_min else "moderate"
-        # 0..1 position within the calibrated band, for the UI.
-        span = max(strong_min - mild_max, 1e-6)
-        score = min(max((s - mild_max) / span, 0.0), 1.0)
-        return {
-            "accent": alts[0]["accent"],
-            "confidence": alts[0]["p"],
-            "alternatives": alts,
-            "strength": {"level": level, "score": round(score, 3)},
-        }
-
-
 _PROFICIENCY_TO_STRENGTH = {
     "near-native": ("mild", 0.0),
     "moderate": ("moderate", 0.5),
     "strong-accent": ("strong", 1.0),
 }
 
+# Expected speechocean762 accuracy (0..10) per tier. These are the same centers
+# train_proficiency.py uses to evaluate the expected score against human
+# ratings (Pearson 0.55 per utterance, 0.79 per speaker passage).
+_TIER_ACCURACY_CENTERS = {
+    "near-native": 9.5,
+    "moderate": 7.8,
+    "strong-accent": 5.0,
+}
+
+
+def accuracy_to_tier(acc: float) -> str:
+    """Same thresholds as train_proficiency.accuracy_to_label."""
+    if acc >= 9.0:
+        return "near-native"
+    if acc >= 7.0:
+        return "moderate"
+    return "strong-accent"
+
 
 class ProficiencyClassifier:
-    """Supervised nativeness / accent-strength Transformer trained on
-    speechocean762 expert ratings."""
+    """Supervised Mandarin-accent-strength Transformer trained on
+    speechocean762 (all-Mandarin speakers) expert ratings."""
 
     def __init__(self, path: str):
         ckpt = torch.load(path, map_location="cpu", weights_only=False)
@@ -233,7 +209,19 @@ class ProficiencyClassifier:
             float(probs[i]) * _PROFICIENCY_TO_STRENGTH.get(label, ("moderate", 0.5))[1]
             for i, label in enumerate(self.labels)
         )
+        # Predicted speechocean762-style accuracy rating, 0..10: probability-
+        # weighted tier centers. The tier label is derived from this number so
+        # the two never disagree on screen.
+        rating = sum(
+            float(probs[i]) * _TIER_ACCURACY_CENTERS.get(label, 7.8)
+            for i, label in enumerate(self.labels)
+        )
         return {
+            "rating": {
+                "score": round(rating, 1),
+                "outOf": 10,
+                "tier": accuracy_to_tier(rating),
+            },
             "strength": {"level": strength_level, "score": round(severity, 3)},
             "proficiency": {
                 "level": top_label,
@@ -244,17 +232,7 @@ class ProficiencyClassifier:
 
 
 _lock = threading.Lock()
-_classifier: Classifier | None = None
 _proficiency_classifier: ProficiencyClassifier | None = None
-
-
-def get_classifier() -> Classifier | None:
-    """Lazy-load the checkpoint; None when no trained model exists yet."""
-    global _classifier
-    with _lock:
-        if _classifier is None and os.path.exists(CHECKPOINT_PATH):
-            _classifier = Classifier(CHECKPOINT_PATH)
-    return _classifier
 
 
 def get_proficiency_classifier() -> ProficiencyClassifier | None:
