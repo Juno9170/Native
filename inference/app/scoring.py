@@ -37,7 +37,6 @@ from functools import lru_cache
 
 import panphon.distance
 import panphon.featuretable
-from phonemizer import phonemize
 from phonemizer.separator import Separator
 
 _dist = panphon.distance.Distance()
@@ -102,11 +101,24 @@ _FUNCTION_WORD_ALTS: dict[str, list[list[str]]] = {
 }
 
 
+_espeak = None
+
+
+def _espeak_phonemize(text: str) -> str:
+    """phonemize() via ONE reused espeak backend. The phonemize() helper builds
+    a new EspeakBackend per call, and each instance loads a private copy of the
+    espeak-ng library that is never freed (~6 MB leaked per call)."""
+    global _espeak
+    if _espeak is None:
+        from phonemizer.backend import EspeakBackend
+
+        _espeak = EspeakBackend("en-us")
+    return _espeak.phonemize([text], separator=_phone_sep, strip=True)[0]
+
+
 def _phonemize_word(word: str) -> list[str]:
     """Expected phoneme tokens for a single word, normalized."""
-    out = phonemize(
-        word, language="en-us", backend="espeak", separator=_phone_sep, strip=True
-    )
+    out = _espeak_phonemize(word)
     out = normalize_ipa(out)
     return [tok for chunk in out.split() for tok in chunk.split("|") if tok]
 
@@ -118,13 +130,7 @@ def _phonemize_words(words: list[str]) -> list[list[str]]:
     Falls back to per-word calls if espeak's word chunking doesn't line up
     1:1 with the word list.
     """
-    out = phonemize(
-        " ".join(words),
-        language="en-us",
-        backend="espeak",
-        separator=_phone_sep,
-        strip=True,
-    )
+    out = _espeak_phonemize(" ".join(words))
     chunks = normalize_ipa(out).split(" ")
     if len(chunks) != len(words):
         return [_phonemize_word(w) for w in words]
@@ -463,7 +469,39 @@ def score(text: str, actual_ipa: str) -> dict:
     if not words:
         raise ValueError("text contains no scoreable words")
     actual_tokens = normalize_ipa(actual_ipa).split()
+    pairs, owner, cutoff, last_tok = _reached_region(
+        word_tokens, expected_tokens, alts, actual_tokens
+    )
+    return _score_from_region(
+        words, word_tokens, expected_tokens, alts, actual_tokens,
+        pairs, owner, cutoff, last_tok,
+    )
 
+
+def reached_region(
+    text: str, actual_ipa: str
+) -> tuple[list[tuple[int | None, int | None]], list[str], list[str], dict[int, list[str]], int]:
+    """The alignment `score` uses, restricted to what was actually read.
+
+    Returns (pairs, expected_tokens, actual_tokens, alts, last_tok): pass-2
+    pairs with expected tokens past the reader's frontier removed (unread
+    text is free, never a deletion), and the token index of the end of the
+    last reached word (-1 when nothing was reached). Raises ValueError when
+    the text has no scoreable words.
+    """
+    words, word_tokens, expected_tokens, alts = _expected_for(text)
+    if not words:
+        raise ValueError("text contains no scoreable words")
+    actual_tokens = normalize_ipa(actual_ipa).split()
+    pairs, _, _, last_tok = _reached_region(word_tokens, expected_tokens, alts, actual_tokens)
+    kept = [(e, a) for e, a in pairs if e is None or e <= last_tok]
+    return kept, expected_tokens, actual_tokens, alts, last_tok
+
+
+def _reached_region(word_tokens, expected_tokens, alts, actual_tokens):
+    """Pass 1 (prefix fit) + pass 2 (full-cost alignment) + frontier walk.
+    Returns (pairs, owner, cutoff, last_tok)."""
+    words = word_tokens  # only its length is used below
     # Expected-token index -> owning word index.
     owner: list[int] = []
     for wi, toks in enumerate(word_tokens):
@@ -514,6 +552,13 @@ def score(text: str, actual_ipa: str) -> dict:
     cutoff = frontier + 1
     # Token index of the end of the last reached word (-1 if none reached).
     last_tok = sum(len(t) for t in word_tokens[:cutoff]) - 1
+    return pairs, owner, cutoff, last_tok
+
+
+def _score_from_region(
+    words, word_tokens, expected_tokens, alts, actual_tokens,
+    pairs, owner, cutoff, last_tok,
+) -> dict:
 
     total_dist = 0.0
     word_dist = [0.0] * len(words)

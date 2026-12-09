@@ -8,6 +8,12 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# No NVIDIA GPU (e.g. a laptop or a Mac): use the CPU compose file. Set
+# COMPOSE_FILE yourself to override.
+if [ -z "${COMPOSE_FILE:-}" ] && ! nvidia-smi >/dev/null 2>&1; then
+  export COMPOSE_FILE=docker-compose.cpu.yml
+fi
+
 cyan=$'\033[1;36m'; green=$'\033[1;32m'; red=$'\033[1;31m'
 dim=$'\033[2m'; reset=$'\033[0m'
 say() { printf '%s[dev]%s %s\n' "$cyan" "$reset" "$*"; }

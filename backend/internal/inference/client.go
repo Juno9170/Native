@@ -47,10 +47,6 @@ type AccentResult struct {
 		Level string  `json:"level"`
 		Score float64 `json:"score"`
 	} `json:"strength"`
-	Proficiency struct {
-		Level      string  `json:"level"`
-		Confidence float64 `json:"confidence"`
-	} `json:"proficiency"`
 }
 
 // Client calls the inference service over HTTP.

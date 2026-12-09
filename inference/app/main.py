@@ -66,54 +66,42 @@ def score_ep(req: ScoreRequest) -> dict:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-def _align_request_features(
-    req: ScoreRequest, min_phonemes: int = 1
-) -> tuple[list[str], float, float, float]:
-    """Validate request text/actualIpa and extract DP deviation features."""
+MIN_SPEECH_PHONEMES = 10  # below this the transcript is silence/noise
+
+
+def _rate(req: ScoreRequest, gate: bool) -> dict:
+    """Shared body of /classify-accent and /proficiency: features over the
+    reached region (accent.extract_features, same code as training) -> 0..10
+    rating -> {rating, strength}. `gate` applies the model's calibrated
+    min_phonemes (too little read text to judge -> 400, card stays hidden)."""
+    model = accent.get_proficiency_classifier()
+    if model is None:
+        raise HTTPException(status_code=503, detail="proficiency model not trained yet")
     try:
-        _, _, expected_tokens, alts = scoring._expected_for(req.text)
+        f = accent.extract_features(req.text, req.actualIpa)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    actual_tokens = scoring.normalize_ipa(req.actualIpa).split()
-    if len(actual_tokens) < min_phonemes:
+    if f.n_actual < (MIN_SPEECH_PHONEMES if gate else 1) or (
+        gate and f.n_expected < model.min_phonemes
+    ):
         raise HTTPException(status_code=400, detail="not enough speech to classify")
-    pairs = scoring._align(expected_tokens, actual_tokens, alts, del_cost=1.0)
-    return accent.compute_deviation_features(
-        pairs, expected_tokens, actual_tokens, alts, scoring._positional_cost
-    )
+    return accent.rating_response(model.predict(f))
 
 
 @app.post("/classify-accent")
 def classify_accent_ep(req: ScoreRequest) -> dict:
-    """Mandarin-accent strength from the deviation sequence between the
-    expected IPA (espeak, from req.text) and the actual IPA (req.actualIpa).
-    The app assumes a Mandarin speaker (speechocean762 is Mandarin-only), so
-    no accent type is predicted. Same request shape as /score. 503 until the
-    proficiency checkpoint exists."""
-    clf = accent.get_proficiency_classifier()
-    if clf is None:
-        raise HTTPException(
-            status_code=503, detail="accent-strength classifier not trained yet"
-        )
-    tokens, mean_dev, frac_ins, frac_del = _align_request_features(
-        req, min_phonemes=10
-    )
-    return clf.classify_tokens(tokens, mean_dev, frac_ins, frac_del)
+    """Mandarin-accent strength as a 0..10 SpeechOcean-scale rating. The app
+    assumes a Mandarin speaker (speechocean762 is Mandarin-only), so no accent
+    type is predicted. Same request shape as /score. 503 until the v2
+    proficiency checkpoint exists; 400 when too little was read to judge."""
+    return _rate(req, gate=True)
 
 
 @app.post("/proficiency")
 def proficiency_ep(req: ScoreRequest) -> dict:
-    """Supervised nativeness / proficiency tier classification trained on
-    speechocean762 expert accuracy labels."""
-    prof_clf = accent.get_proficiency_classifier()
-    if prof_clf is None:
-        raise HTTPException(
-            status_code=503, detail="proficiency classifier not trained yet"
-        )
-    tokens, mean_dev, frac_ins, frac_del = _align_request_features(
-        req, min_phonemes=1
-    )
-    return prof_clf.classify_tokens(tokens, mean_dev, frac_ins, frac_del)
+    """Same model and response as /classify-accent, without the minimum-length
+    gate (diagnostics / offline use)."""
+    return _rate(req, gate=False)
 
 
 class AlignRequest(BaseModel):

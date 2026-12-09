@@ -1,9 +1,19 @@
 // Semicircular gauge. With a `rating` ({score, outOf, tier}) it shows a
 // speechocean762-style accuracy such as 9.2/10; otherwise it falls back to the
 // alignment similarity (0..1) as a percentage.
+// With a rating, the color comes from the server's tier (the same tier that
+// drives the accent card) rather than being re-derived from the number here.
+const TIER_COLOR = {
+  'near-native': 'var(--olive)',
+  moderate: 'var(--rust)',
+  'strong-accent': 'var(--saddle)',
+};
+
 export default function Gauge({ score, rating }) {
   const frac = rating ? rating.score / (rating.outOf || 10) : score;
-  const color = frac >= 0.9 ? 'var(--olive)' : frac >= 0.7 ? 'var(--rust)' : 'var(--saddle)';
+  const color = rating
+    ? TIER_COLOR[rating.tier] ?? 'var(--rust)'
+    : frac >= 0.9 ? 'var(--olive)' : frac >= 0.7 ? 'var(--rust)' : 'var(--saddle)';
   const label = rating
     ? `Predicted pronunciation accuracy ${rating.score.toFixed(1)} out of ${rating.outOf}, ${rating.tier}`
     : `Overall score ${Math.round(score * 100)} percent`;

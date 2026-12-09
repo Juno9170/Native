@@ -1,18 +1,14 @@
-"""Train the supervised nativeness / proficiency Transformer on speechocean762.
+"""Train the v2 proficiency model: a 0..10 rating regressor.
 
-Consumes /training/speechocean_features.jsonl (produced by eval_speechocean.py),
-strictly preserving speechocean762's disjoint train/test speaker split.
+Input: /training/derived/features.jsonl (build_dataset.py) — SpeechOcean762
+learners (expert sentence accuracy) plus native anchors (Piper TTS,
+LibriSpeech, SAA; label 10.0), each clip as clean + augmented variants.
 
-Labels (from 5-expert human accuracy in 0..10):
-  - near-native   (accuracy >= 9.0)
-  - moderate      (7.0 <= accuracy < 9.0)
-  - strong-accent (accuracy < 7.0)
+  python /training/train_proficiency.py [--epochs 40] [--seeds 42,43,44]
 
-Trains AccentNet over S:/D:/I: deviation tokens + [mean_dev, frac_ins, frac_del,
-frac_sub] with speaker-level train/val split, class-weighted cross-entropy +
-label smoothing, cosine LR schedule, and early stopping on validation macro-F1.
-Evaluates on both held-out test utterances and speaker-concatenated test
-passages, and saves /training/checkpoints/proficiency.pt.
+Outputs /training/checkpoints/proficiency.pt (format 2, RatingEnsemble) and
+/training/proficiency_eval.json (clean vs augmented metrics, native shares,
+length curve, chosen min_phonemes, pass bar).
 """
 
 import argparse
@@ -25,340 +21,360 @@ from collections import Counter, defaultdict
 
 import numpy as np
 import torch
-import torch.nn as nn
-from sklearn.metrics import classification_report, confusion_matrix, f1_score
-from sklearn.model_selection import train_test_split
+import torch.nn.functional as F
+from scipy.stats import pearsonr, spearmanr
+from sklearn.metrics import f1_score
 
 sys.path.insert(0, os.environ.get("NATIVE_APP_DIR", "/app"))
 from app.accent import (  # noqa: E402
-    AccentNet,
-    PAD,
-    deviation_only,
-    encode,
-    scalar_features,
+    Features,
+    RatingEnsemble,
+    RatingNet,
+    TokenEncoder,
+    accuracy_to_tier,
+    collate_encoded,
+    scalar_vector,
 )
 
-FEATURES_PATH = os.environ.get(
-    "SPEECHOCEAN_FEATURES", "/training/speechocean_features.jsonl"
-)
-OUT_DIR = os.environ.get("PROFICIENCY_OUT_DIR", "/training/checkpoints")
+FEATURES = os.environ.get("PROFICIENCY_FEATURES", "/training/derived/features.jsonl")
+CKPT = os.environ.get("PROFICIENCY_CKPT", "/training/checkpoints/proficiency.pt")
 EVAL_OUT = os.environ.get("PROFICIENCY_EVAL", "/training/proficiency_eval.json")
 
-SEED = 42
-VOCAB_MIN_FREQ = 2
-VOCAB_MAX = 3000
+LEARNER = "speechocean"
+NATIVE_SOURCES = ("tts", "librispeech", "saa")
+SEEDS = [42, 43, 44]
+EPOCHS, PATIENCE, BATCH, LR, WD = 40, 10, 64, 1e-3, 1e-4
+HUBER_DELTA = 1.0
+CROP_MIN, TOK_DROPOUT = 0.6, 0.05
+PASSAGES_PER_SPEAKER = 8
+TIERS = ["near-native", "moderate", "strong-accent"]
+BUCKETS = [10, 20, 40, 80, 160]
+GATE_MAX_MAE, GATE_MIN_NATIVE_SHARE = 1.5, 0.8
+FEATURE_KEYS = ("tokens", "mean_dev", "frac_ins", "frac_del", "dp_score",
+                "dev_rate", "n_expected", "n_actual")
 
-EPOCHS = 120
-BATCH = 32
-LR = 1e-3
-LABEL_SMOOTHING = 0.05
-PATIENCE = 15
-CROP_MIN = 0.6
-TOK_DROPOUT = 0.05
 
-LABELS = ["near-native", "moderate", "strong-accent"]
-
+# --- legacy helpers (v1 tier labels; still used by tests/eval tooling) -------
 
 def accuracy_to_label(acc: float) -> str:
-    if acc >= 9.0:
-        return "near-native"
-    if acc >= 7.0:
-        return "moderate"
-    return "strong-accent"
+    return accuracy_to_tier(acc)
 
 
 def combine_utterances(utts: list[dict]) -> dict:
-    """Merge multiple utterances from one speaker into a passage-length sample."""
-    tokens: list[str] = []
-    weighted_dev = 0.0
-    total_matched = 0
-    for u in utts:
-        tokens.extend(u["tokens"])
-        matched = sum(
-            1 for t in u["tokens"] if t.startswith("M:") or t.startswith("S:")
-        )
-        weighted_dev += u["mean_dev"] * matched
-        total_matched += matched
-    n = max(len(tokens), 1)
-    n_ins = sum(1 for t in tokens if t.startswith("I:"))
-    n_del = sum(1 for t in tokens if t.startswith("D:"))
-    mean_dev = weighted_dev / total_matched if total_matched else 1.0
+    """v1: merge one speaker's utterances (tokens/mean_dev/human_accuracy)."""
+    tokens = [t for u in utts for t in u["tokens"]]
+    matched = [sum(1 for t in u["tokens"] if t[:2] in ("M:", "S:")) for u in utts]
+    tot = sum(matched)
     mean_acc = float(np.mean([u["human_accuracy"] for u in utts]))
+    n = max(len(tokens), 1)
     return {
-        "speaker": utts[0]["speaker"],
-        "tokens": tokens,
-        "mean_dev": mean_dev,
-        "frac_ins": n_ins / n,
-        "frac_del": n_del / n,
-        "human_accuracy": mean_acc,
-        "label": accuracy_to_label(mean_acc),
+        "speaker": utts[0]["speaker"], "tokens": tokens,
+        "mean_dev": sum(u["mean_dev"] * m for u, m in zip(utts, matched)) / tot if tot else 1.0,
+        "frac_ins": sum(t.startswith("I:") for t in tokens) / n,
+        "frac_del": sum(t.startswith("D:") for t in tokens) / n,
+        "human_accuracy": mean_acc, "label": accuracy_to_label(mean_acc),
     }
 
 
-def make_speaker_chunks(
-    rows: list[dict], rng: random.Random, chunks_per_speaker: int = 8
-) -> list[dict]:
-    """Create multi-utterance passage samples within each speaker (no leakage)."""
-    by_spk: dict[str, list[dict]] = defaultdict(list)
-    for r in rows:
-        by_spk[r["speaker"]].append(r)
+# --- data ----------------------------------------------------------------------
 
-    out: list[dict] = []
-    for spk in sorted(by_spk):
-        utts = by_spk[spk]
-        if len(utts) < 2:
-            continue
-        # Always include the full speaker passage once.
-        out.append(combine_utterances(utts))
-        for _ in range(chunks_per_speaker):
-            k = rng.randint(min(4, len(utts)), min(12, len(utts)))
-            out.append(combine_utterances(rng.sample(utts, k)))
+def split_rows(rows: list[dict]) -> dict[str, list[dict]]:
+    """Group rows by split; refuse speaker leakage across splits."""
+    out: dict[str, list[dict]] = {"train": [], "val": [], "test": []}
+    seen: dict[tuple[str, str], str] = {}
+    for r in rows:
+        key = (r["source"], r["speaker"])
+        if seen.setdefault(key, r["split"]) != r["split"]:
+            raise ValueError(f"speaker {key} appears in {seen[key]} and {r['split']}")
+        out[r["split"]].append(r)
     return out
 
 
-def build_vocab(rows: list[dict]) -> dict[str, int]:
-    freq = Counter(t for r in rows for t in deviation_only(r["tokens"]))
-    vocab = {"<pad>": PAD, "<unk>": 1}
-    for tok, c in freq.most_common(VOCAB_MAX):
-        if c >= VOCAB_MIN_FREQ:
-            vocab[tok] = len(vocab)
-    return vocab
-
-
-def augment(ids: list[int], rng: random.Random) -> list[int]:
-    n = len(ids)
-    if n > 8:
-        w = rng.randint(max(4, int(CROP_MIN * n)), n)
-        start = rng.randint(0, n - w)
-        ids = ids[start : start + w]
-    return [t for t in ids if rng.random() > TOK_DROPOUT] or [PAD]
-
-
-def collate(batch_ids, batch_scalars):
-    n = max(len(b) for b in batch_ids)
-    out = torch.full((len(batch_ids), n), PAD, dtype=torch.long)
-    for i, b in enumerate(batch_ids):
-        out[i, : len(b)] = torch.tensor(b, dtype=torch.long)
-    return out, torch.tensor(batch_scalars, dtype=torch.float32)
-
-
-def run_epoch(model, data, scalars, y, rng, opt=None, class_w=None):
-    train = opt is not None
-    model.train() if train else model.eval()
-    order = list(range(len(data)))
-    rng.shuffle(order)
-    total_loss, preds, gold = 0.0, [], []
-    for i in range(0, len(order), BATCH):
-        idx = order[i : i + BATCH]
-        ids = [augment(data[j], rng) if train else data[j] for j in idx]
-        x, sc = collate(ids, [scalars[j] for j in idx])
-        yb = torch.tensor([y[j] for j in idx], dtype=torch.long)
-        with torch.set_grad_enabled(train):
-            logits = model(x, sc)
-            loss = nn.functional.cross_entropy(
-                logits, yb, weight=class_w, label_smoothing=LABEL_SMOOTHING
-            )
-            if train:
-                opt.zero_grad()
-                loss.backward()
-                opt.step()
-        total_loss += float(loss) * len(idx)
-        preds.extend(logits.argmax(-1).tolist())
-        gold.extend(yb.tolist())
-    return total_loss / max(len(data), 1), preds, gold
-
-
-@torch.no_grad()
-def predict_probs(model, data, scalars) -> np.ndarray:
-    model.eval()
-    outs = []
-    for i in range(0, len(data), BATCH):
-        x, sc = collate(data[i : i + BATCH], scalars[i : i + BATCH])
-        outs.append(torch.softmax(model(x, sc), dim=-1).cpu().numpy())
-    return np.concatenate(outs, axis=0)
-
-
-def evaluate_split(name: str, model, rows: list[dict], vocab: dict[str, int]) -> dict:
-    if not rows:
-        return {}
-    data = [encode(r["tokens"], vocab) for r in rows]
-    scalars = [
-        scalar_features(r["tokens"], r["mean_dev"], r["frac_ins"], r["frac_del"])
-        for r in rows
-    ]
-    y_true = np.array([LABELS.index(r["label"]) for r in rows], dtype=np.int64)
-    probs = predict_probs(model, data, scalars)
-    y_pred = probs.argmax(axis=-1)
-
-    acc = float(np.mean(y_true == y_pred))
-    macro_f1 = float(f1_score(y_true, y_pred, average="macro", zero_division=0))
-
-    # Multi-class Brier score: mean squared error of probability vector vs one-hot.
-    one_hot = np.eye(len(LABELS), dtype=np.float64)[y_true]
-    brier = float(np.mean(np.sum((probs - one_hot) ** 2, axis=1)))
-
-    # Expected nativeness score in [4.0, 9.5] correlated against human accuracy.
-    tier_centers = np.array([9.5, 7.8, 5.0], dtype=np.float64)
-    pred_score = probs @ tier_centers
-    hum_acc = np.array([r["human_accuracy"] for r in rows], dtype=np.float64)
-    pearson = (
-        float(np.corrcoef(pred_score, hum_acc)[0, 1])
-        if len(rows) > 1 and np.std(pred_score) > 0 and np.std(hum_acc) > 0
-        else 0.0
-    )
-
-    print(f"\n=== {name} (n={len(rows)}) ===")
-    print(
-        classification_report(
-            y_true,
-            y_pred,
-            labels=list(range(len(LABELS))),
-            target_names=LABELS,
-            digits=3,
-            zero_division=0,
-        )
-    )
-    print(
-        f"accuracy={acc:.3f} macroF1={macro_f1:.3f} brier={brier:.4f} "
-        f"expected_score_pearson={pearson:.4f}"
-    )
+def combine_rows(rows: list[dict]) -> dict:
+    """Concatenate one speaker's utterances (same variant) into a passage."""
+    tokens = [t for r in rows for t in r["tokens"]]
+    n_tok = max(len(tokens), 1)
+    n_exp = sum(r["n_expected"] for r in rows)
+    matched = [sum(1 for t in r["tokens"] if t[:2] in ("M:", "S:")) for r in rows]
+    tot = sum(matched)
+    n_dev = sum(1 for t in tokens if not t.startswith("M:"))
     return {
-        "n": int(len(rows)),
-        "accuracy": round(acc, 4),
-        "macro_f1": round(macro_f1, 4),
-        "brier_score": round(brier, 4),
-        "expected_score_pearson": round(pearson, 4),
-        "confusion_matrix": confusion_matrix(
-            y_true, y_pred, labels=list(range(len(LABELS)))
-        ).tolist(),
+        **{k: rows[0][k] for k in ("source", "speaker", "split", "variant")},
+        "id": "+".join(r["id"] for r in rows),
+        "tokens": tokens,
+        "mean_dev": sum(r["mean_dev"] * m for r, m in zip(rows, matched)) / tot if tot else 1.0,
+        "frac_ins": sum(t.startswith("I:") for t in tokens) / n_tok,
+        "frac_del": sum(t.startswith("D:") for t in tokens) / n_tok,
+        "dp_score": sum(r["dp_score"] * r["n_expected"] for r in rows) / max(n_exp, 1),
+        "dev_rate": n_dev / max(n_exp, 1),
+        "n_expected": n_exp,
+        "n_actual": sum(r["n_actual"] for r in rows),
+        "label": float(np.mean([r["label"] for r in rows])),
+        "passage": True,
     }
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--no-grouped", action="store_true", help="Skip speaker-grouped training passages")
-    parser.add_argument("--epochs", type=int, default=EPOCHS)
-    args = parser.parse_args()
+def _groups(rows: list[dict]) -> dict[tuple, list[dict]]:
+    g: dict[tuple, list[dict]] = defaultdict(list)
+    for r in rows:
+        g[(r["source"], r["speaker"], r["variant"])].append(r)
+    return g
 
-    torch.manual_seed(SEED)
-    rng = random.Random(SEED)
 
-    with open(FEATURES_PATH, encoding="utf-8") as fh:
-        raw_rows = [json.loads(line) for line in fh if line.strip()]
-    for r in raw_rows:
-        r["label"] = accuracy_to_label(r["human_accuracy"])
+def make_passages(rows: list[dict], rng: random.Random, per_speaker: int) -> list[dict]:
+    """Per (source, speaker, variant): the full passage plus `per_speaker`
+    random 4–12 utterance passages. Every source gets passages, so passage
+    length can never separate natives from learners."""
+    out = []
+    groups = _groups(rows)
+    for key in sorted(groups):
+        utts = sorted(groups[key], key=lambda r: r["id"])
+        if len(utts) < 2:
+            continue
+        out.append(combine_rows(utts))
+        for _ in range(per_speaker):
+            k = rng.randint(min(4, len(utts)), min(12, len(utts)))
+            out.append(combine_rows(rng.sample(utts, k)))
+    return out
 
-    train_all = [r for r in raw_rows if r["split"] == "train"]
-    test_utts = [r for r in raw_rows if r["split"] == "test"]
-    assert train_all and test_utts, "Need both train and test splits extracted"
 
-    # Speaker-level stratified split of train speakers -> train / val (zero speaker leakage).
-    spk_accs: dict[str, list[float]] = defaultdict(list)
-    for r in train_all:
-        spk_accs[r["speaker"]].append(r["human_accuracy"])
-    speakers = sorted(spk_accs)
-    spk_labels = [accuracy_to_label(float(np.mean(spk_accs[s]))) for s in speakers]
-    # Fall back to unstratified if a speaker-mean tier has <2 speakers.
-    strat = spk_labels if min(Counter(spk_labels).values()) >= 2 else None
-    tr_spks, va_spks = train_test_split(
-        speakers, test_size=0.15, random_state=SEED, stratify=strat
-    )
-    tr_spk_set, va_spk_set = set(tr_spks), set(va_spks)
+def row_weights(rows: list[dict]) -> list[float]:
+    """Learners weigh 1 each; natives share a total equal to the learners',
+    split equally between the native sources present."""
+    learners = sum(1 for r in rows if r["source"] == LEARNER)
+    counts = Counter(r["source"] for r in rows if r["source"] != LEARNER)
+    per_src = learners / max(len(counts), 1)
+    return [1.0 if r["source"] == LEARNER else per_src / counts[r["source"]] for r in rows]
 
-    tr_utts = [r for r in train_all if r["speaker"] in tr_spk_set]
-    va_utts = [r for r in train_all if r["speaker"] in va_spk_set]
 
-    tr_rows = list(tr_utts)
-    if not args.no_grouped:
-        tr_rows.extend(make_speaker_chunks(tr_utts, rng, chunks_per_speaker=8))
+def _features(r: dict) -> Features:
+    return Features(**{k: r[k] for k in FEATURE_KEYS})
 
-    vocab = build_vocab(tr_rows)
-    print(
-        f"train_samples={len(tr_rows)} (utts={len(tr_utts)}), "
-        f"val_utts={len(va_utts)}, test_utts={len(test_utts)}, vocab={len(vocab)}"
-    )
-    print("train class counts:", dict(Counter(r["label"] for r in tr_rows)))
 
-    def encode_rows(rows):
-        d = [encode(r["tokens"], vocab) for r in rows]
-        sc = [
-            scalar_features(r["tokens"], r["mean_dev"], r["frac_ins"], r["frac_del"])
-            for r in rows
-        ]
-        y = [LABELS.index(r["label"]) for r in rows]
-        return d, sc, y
+# --- model ----------------------------------------------------------------------
 
-    d_tr, sc_tr, y_tr = encode_rows(tr_rows)
-    d_va, sc_va, y_va = encode_rows(va_utts)
+def _encode_all(enc: TokenEncoder, rows: list[dict]):
+    items = [enc.encode(r["tokens"]) for r in rows]
+    scalars = torch.tensor([scalar_vector(_features(r)) for r in rows], dtype=torch.float32)
+    return items, scalars
 
-    freq = Counter(y_tr)
-    w = torch.tensor(
-        [1.0 / math.sqrt(max(freq[c], 1)) for c in range(len(LABELS))],
-        dtype=torch.float32,
-    )
-    w = w / w.mean()
 
-    model = AccentNet(len(vocab), len(LABELS))
-    opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=1e-4)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
+def _augment(item, rng: random.Random):
+    t, e, a, d = item
+    n = len(t)
+    if n > 8:
+        w = rng.randint(max(4, int(CROP_MIN * n)), n)
+        s = rng.randint(0, n - w)
+        t, e, a, d = t[s:s + w], e[s:s + w], a[s:s + w], d[s:s + w]
+    keep = torch.tensor([rng.random() > TOK_DROPOUT for _ in range(len(t))])
+    if keep.any():
+        t, e, a, d = t[keep], e[keep], a[keep], d[keep]
+    return t, e, a, d
 
-    best_f1, best_state, best_epoch, bad = -1.0, None, 0, 0
-    for epoch in range(1, args.epochs + 1):
-        loss, _, _ = run_epoch(model, d_tr, sc_tr, y_tr, rng, opt=opt, class_w=w)
+
+def predict(members: list[RatingNet], enc_items, scalars, device: str) -> np.ndarray:
+    preds = np.zeros(len(enc_items))
+    with torch.inference_mode():
+        for m in members:
+            m.eval().to(device)
+            for i in range(0, len(enc_items), 256):
+                batch = [x.to(device) for x in collate_encoded(enc_items[i:i + 256])]
+                preds[i:i + 256] += m(*batch, scalars[i:i + 256].to(device)).cpu().numpy()
+            m.to("cpu")
+    return preds / len(members)
+
+
+def train_member(seed: int, enc: TokenEncoder, train, val_sets, epochs: int, device: str) -> RatingNet:
+    torch.manual_seed(seed)
+    rng = random.Random(seed)
+    items, scalars, labels, weights = train
+    model = RatingNet(len(enc.phones)).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WD)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1))
+    best, best_state, bad = math.inf, None, 0
+    for epoch in range(1, epochs + 1):
+        model.train()
+        order = list(range(len(items)))
+        rng.shuffle(order)
+        for i in range(0, len(order), BATCH):
+            idx = order[i:i + BATCH]
+            batch = [x.to(device) for x in collate_encoded([_augment(items[j], rng) for j in idx])]
+            out = model(*batch, scalars[idx].to(device))
+            loss = F.huber_loss(out, labels[idx].to(device), delta=HUBER_DELTA, reduction="none")
+            w = weights[idx].to(device)
+            loss = (loss * w).sum() / w.sum()
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
         sched.step()
-        _, preds, gold = run_epoch(model, d_va, sc_va, y_va, rng)
-        f1 = float(f1_score(gold, preds, average="macro", zero_division=0))
-        acc = float(np.mean(np.array(gold) == np.array(preds)))
-        if epoch % 5 == 0 or epoch < 10:
-            print(
-                f"epoch {epoch:3d} loss={loss:.4f} val_acc={acc:.3f} val_macroF1={f1:.3f}",
-                flush=True,
-            )
-        if f1 > best_f1:
-            best_f1, best_epoch = f1, epoch
-            best_state = {k: v.clone() for k, v in model.state_dict().items()}
-            bad = 0
+        # Validation: mean of learner MAE and native MAE (both matter equally).
+        maes = [float(np.mean(np.abs(predict([model], vi, vs, device) - vy.numpy())))
+                for vi, vs, vy in val_sets if len(vi)]
+        score = float(np.mean(maes)) if maes else -epoch
+        model.to(device)
+        if score < best:
+            best, bad = score, 0
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
         else:
             bad += 1
             if bad >= PATIENCE:
-                print(f"early stop (best val_macroF1={best_f1:.3f} @ epoch {best_epoch})")
                 break
-
+        print(f"  seed {seed} epoch {epoch:3d} val={score:.3f} best={best:.3f}", flush=True)
+    model = RatingNet(len(enc.phones))
     model.load_state_dict(best_state)
+    return model.eval()
 
-    # Evaluate on held-out test utterances and speaker-concatenated test passages.
-    test_by_spk: dict[str, list[dict]] = defaultdict(list)
-    for r in test_utts:
-        test_by_spk[r["speaker"]].append(r)
-    test_passages = [
-        combine_utterances(test_by_spk[spk]) for spk in sorted(test_by_spk)
-    ]
 
-    metrics = {
-        "labels": LABELS,
-        "best_epoch": best_epoch,
-        "val_macro_f1": round(best_f1, 4),
-        "test_utterances": evaluate_split("Test Utterances", model, test_utts, vocab),
-        "test_speaker_passages": evaluate_split(
-            "Test Speaker Passages", model, test_passages, vocab
-        ),
+# --- evaluation ------------------------------------------------------------------
+
+def _safe_corr(fn, a, b) -> float:
+    if len(a) < 2 or np.std(a) == 0 or np.std(b) == 0:
+        return 0.0
+    return float(fn(a, b)[0])
+
+
+def regression_report(pred: np.ndarray, rows: list[dict]) -> dict:
+    y = np.array([r["label"] for r in rows], dtype=float)
+    dp = np.array([r["dp_score"] for r in rows], dtype=float)
+    true_t = [accuracy_to_tier(v) for v in y]
+    pred_t = [accuracy_to_tier(round(float(v), 1)) for v in pred]
+    return {
+        "n": len(rows),
+        "pearson": round(_safe_corr(pearsonr, pred, y), 4),
+        "spearman": round(_safe_corr(spearmanr, pred, y), 4),
+        "mae": round(float(np.mean(np.abs(pred - y))), 4) if len(rows) else 0.0,
+        "tier_accuracy": round(float(np.mean([a == b for a, b in zip(true_t, pred_t)])), 4) if rows else 0.0,
+        "tier_macro_f1": round(float(f1_score(true_t, pred_t, labels=TIERS, average="macro", zero_division=0)), 4) if rows else 0.0,
+        "majority_baseline": round(max(Counter(true_t).values()) / len(true_t), 4) if rows else 0.0,
+        "dp_score_pearson": round(_safe_corr(pearsonr, dp, y), 4),
     }
 
-    os.makedirs(OUT_DIR, exist_ok=True)
-    ckpt_path = os.path.join(OUT_DIR, "proficiency.pt")
-    torch.save(
-        {
-            "state_dict": best_state,
-            "vocab": vocab,
-            "labels": LABELS,
-            "config": {},
-            "eval_metrics": metrics,
-        },
-        ckpt_path,
-    )
-    with open(EVAL_OUT, "w", encoding="utf-8") as fh:
+
+def native_report(pred: np.ndarray) -> dict:
+    r = np.round(pred, 1)
+    return {"n": int(len(pred)),
+            "share_ge_9": round(float(np.mean(r >= 9.0)), 4) if len(pred) else 0.0,
+            "mean_rating": round(float(np.mean(pred)), 3) if len(pred) else 0.0}
+
+
+def _bucket(n: int) -> str:
+    return str(max([b for b in BUCKETS if b <= n] or [BUCKETS[0]]))
+
+
+def choose_min_phonemes(curve: dict) -> int:
+    """Smallest bucket edge from which every longer bucket has MAE ≤ 1.5 and
+    native ≥9 share ≥ 0.8 (floor 10; the largest edge if none qualifies)."""
+    def ok(b):
+        c = curve.get(str(b))
+        return c is None or (c["mae"] <= GATE_MAX_MAE and c["native_share_ge_9"] >= GATE_MIN_NATIVE_SHARE)
+
+    for i, b in enumerate(BUCKETS):
+        if all(ok(x) for x in BUCKETS[i:]):
+            return b
+    return BUCKETS[-1]
+
+
+def pass_bar(m: dict) -> dict[str, bool]:
+    c, a = m["clean"], m["augmented"]
+    utt = c["speechocean_utterances"]["pearson"]
+    res = {
+        "utterance_pearson_gt_0.55": utt > 0.55,
+        "utterance_pearson_gt_dp_score": utt > c["speechocean_utterances"]["dp_score_pearson"],
+        "passage_pearson_ge_0.79": c["speechocean_passages"]["pearson"] >= 0.79,
+        "augmented_within_0.05": utt - a["speechocean_utterances"]["pearson"] <= 0.05,
+    }
+    for src, v in c["natives"].items():
+        res[f"natives_{src}_ge_9_share_ge_0.85"] = v["share_ge_9"] >= 0.85
+    return res
+
+
+def evaluate(members, enc, test_rows: list[dict], device: str) -> dict:
+    out: dict = {}
+    curve_rows: dict[str, list] = defaultdict(list)
+    for cond, keep in (("clean", lambda v: v == 0), ("augmented", lambda v: v > 0)):
+        rows = [r for r in test_rows if keep(r["variant"])]
+        learners = [r for r in rows if r["source"] == LEARNER]
+        passages = [combine_rows(g) for _, g in sorted(_groups(learners).items())]
+        res: dict = {}
+        for name, rs in (("speechocean_utterances", learners), ("speechocean_passages", passages)):
+            p = predict(members, *_encode_all(enc, rs), device) if rs else np.array([])
+            res[name] = regression_report(p, rs)
+            if cond == "clean":
+                curve_rows["learner"] += list(zip(rs, p))
+        p_utt = predict(members, *_encode_all(enc, learners), device) if learners else np.array([])
+        sub9 = [pv for r, pv in zip(learners, p_utt) if r["label"] < 9.0]
+        res["learner_false_near_native"] = round(float(np.mean(np.round(sub9, 1) >= 9.0)), 4) if sub9 else 0.0
+        res["natives"] = {}
+        for src in NATIVE_SOURCES:
+            rs = [r for r in rows if r["source"] == src]
+            p = predict(members, *_encode_all(enc, rs), device) if rs else np.array([])
+            res["natives"][src] = native_report(p)
+            if cond == "clean":
+                curve_rows["native"] += list(zip(rs, p))
+        out[cond] = res
+
+    curve = {}
+    for b in BUCKETS:
+        lr = [(r, p) for r, p in curve_rows["learner"] if _bucket(r["n_expected"]) == str(b)]
+        nr = [p for r, p in curve_rows["native"] if _bucket(r["n_expected"]) == str(b)]
+        if not lr and not nr:
+            continue
+        curve[str(b)] = {
+            "n_learner": len(lr), "n_native": len(nr),
+            "mae": round(float(np.mean([abs(p - r["label"]) for r, p in lr])), 4) if lr else 0.0,
+            "native_share_ge_9": round(float(np.mean(np.round(nr, 1) >= 9.0)), 4) if nr else 1.0,
+        }
+    out["length_curve"] = curve
+    out["min_phonemes"] = choose_min_phonemes(curve)
+    out["pass_bar"] = pass_bar(out)
+    return out
+
+
+# --- entry point ------------------------------------------------------------------
+
+def _load(path: str) -> list[dict]:
+    with open(path, encoding="utf-8") as fh:
+        return [json.loads(line) for line in fh if line.strip()]
+
+
+def run(features_path: str = FEATURES, ckpt_path: str = CKPT, eval_path: str = EVAL_OUT,
+        epochs: int = EPOCHS, seeds: list[int] = SEEDS, device: str | None = None) -> dict:
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    rng = random.Random(42)
+    splits = split_rows(_load(features_path))
+    train_rows = splits["train"] + make_passages(splits["train"], rng, PASSAGES_PER_SPEAKER)
+    print(f"train samples={len(train_rows)} val={len(splits['val'])} test={len(splits['test'])} "
+          f"device={device}", flush=True)
+    print("train by source:", dict(Counter(r["source"] for r in train_rows)), flush=True)
+
+    enc = TokenEncoder.build([r["tokens"] for r in train_rows], min_freq=2)
+    items, scalars = _encode_all(enc, train_rows)
+    train = (items, scalars,
+             torch.tensor([r["label"] for r in train_rows], dtype=torch.float32),
+             torch.tensor(row_weights(train_rows), dtype=torch.float32))
+    val_sets = []
+    for pick in (lambda r: r["source"] == LEARNER, lambda r: r["source"] != LEARNER):
+        vr = [r for r in splits["val"] if pick(r)]
+        vi, vs = _encode_all(enc, vr) if vr else ([], torch.zeros((0, 7)))
+        val_sets.append((vi, vs, torch.tensor([r["label"] for r in vr], dtype=torch.float32)))
+
+    members = [train_member(s, enc, train, val_sets, epochs, device) for s in seeds]
+    metrics = evaluate(members, enc, splits["test"], device)
+    ens = RatingEnsemble(enc, members, min_phonemes=metrics["min_phonemes"])
+    os.makedirs(os.path.dirname(ckpt_path) or ".", exist_ok=True)
+    ens.save(ckpt_path, eval_metrics=metrics)
+    with open(eval_path, "w", encoding="utf-8") as fh:
         json.dump(metrics, fh, indent=2)
-    print(f"\nsaved {ckpt_path} and {EVAL_OUT}")
+    print(json.dumps(metrics, indent=2), flush=True)
+    return metrics
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--epochs", type=int, default=EPOCHS)
+    ap.add_argument("--seeds", default=",".join(map(str, SEEDS)))
+    args = ap.parse_args()
+    run(epochs=args.epochs, seeds=[int(s) for s in args.seeds.split(",")])
 
 
 if __name__ == "__main__":

@@ -13,17 +13,20 @@ This is deliberately text-independent: the model learns systematic
 deviation PATTERNS (e.g. S:θ>s, D:h, I:ə), not the passage, so it
 transfers to arbitrary user-typed text.
 
-Scope: every learner in the training data (speechocean762) is a Mandarin
-speaker, so the app does NOT try to identify which accent is being heard.
-It only estimates how strong the Mandarin accent is: a supervised
-transformer (trained by inference/training/train_proficiency.py) maps the
-deviation sequence to near-native / moderate / strong-accent tiers.
-When no checkpoint is present the classifier is unavailable and the
-endpoint reports 503.
+Scope: every rated learner in the training data (speechocean762) is a
+Mandarin speaker, so the app does NOT identify which accent is heard. It
+predicts a 0..10 SpeechOcean-scale rating (natives anchored at 10) with a
+small ensemble (RatingEnsemble) trained by
+inference/training/train_proficiency.py; tier and strength derive from that
+rating. Only the REACHED part of the passage counts (extract_features), so
+stopping early is not an accent. Without a format-2 checkpoint the model is
+unavailable and the endpoints report 503.
 """
 
+import math
 import os
 import threading
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
@@ -34,60 +37,6 @@ PROFICIENCY_CHECKPOINT_PATH = os.environ.get(
 
 PAD, UNK = 0, 1
 MAX_LEN = 512
-
-
-class AccentNet(nn.Module):
-    """Embedding + 2-layer transformer encoder + mean-pool; the pooled
-    vector is concatenated with global scalar stats before the head."""
-
-    N_SCALARS = 4  # mean_dev, frac_ins, frac_del, frac_sub — see scalar_features
-
-    def __init__(
-        self,
-        vocab_size: int,
-        n_classes: int,
-        d_model: int = 128,
-        nhead: int = 4,
-        num_layers: int = 2,
-        dim_ff: int = 256,
-        dropout: float = 0.2,
-    ):
-        super().__init__()
-        self.embed = nn.Embedding(vocab_size, d_model, padding_idx=PAD)
-        self.pos = nn.Embedding(MAX_LEN, d_model)
-        layer = nn.TransformerEncoderLayer(
-            d_model=d_model,
-            nhead=nhead,
-            dim_feedforward=dim_ff,
-            dropout=dropout,
-            batch_first=True,
-            norm_first=True,
-        )
-        self.encoder = nn.TransformerEncoder(layer, num_layers=num_layers)
-        self.dropout = nn.Dropout(dropout)
-        self.norm = nn.LayerNorm(d_model + self.N_SCALARS)
-        self.head = nn.Linear(d_model + self.N_SCALARS, n_classes)
-
-    def forward(self, ids: torch.Tensor, scalars: torch.Tensor) -> torch.Tensor:
-        # ids: (B, T) padded with PAD; scalars: (B, N_SCALARS). Returns
-        # class logits (B, C).
-        mask = ids == PAD  # True = ignore
-        # Guard against all-PAD rows (zero deviation tokens): TransformerEncoder
-        # produces NaN when every key in src_key_padding_mask is True. Unmask
-        # position 0 for those rows, then zero them out via `keep` below.
-        no_tok = mask.all(dim=1)
-        safe_mask = mask
-        if no_tok.any():
-            safe_mask = mask.clone()
-            safe_mask[no_tok, 0] = False
-        pos = torch.arange(ids.size(1), device=ids.device).clamp(max=MAX_LEN - 1)
-        x = self.embed(ids) + self.pos(pos)
-        x = self.encoder(x, src_key_padding_mask=safe_mask)
-        # Masked mean pool.
-        keep = (~mask).unsqueeze(-1).float()
-        x = (x * keep).sum(dim=1) / keep.sum(dim=1).clamp(min=1.0)
-        x = torch.cat([x, scalars], dim=1)
-        return self.head(self.dropout(self.norm(x)))
 
 
 def compute_deviation_features(
@@ -121,36 +70,43 @@ def compute_deviation_features(
     return tokens, mean_dev, n_ins / n, n_del / n
 
 
-def pairs_to_tokens(pairs, expected, actual, alts, positional_cost) -> list[str]:
-    """Alignment pairs -> deviation tokens. positional_cost(e, a_tok) is
-    scoring._positional_cost; passed in so training and runtime share the
-    exact format used by train_proficiency.py."""
-    tokens, _, _, _ = compute_deviation_features(
-        pairs, expected, actual, alts, positional_cost
+@dataclass
+class Features:
+    """Everything the proficiency model sees, computed identically at train
+    time (training/build_dataset.py) and at runtime (/classify-accent)."""
+
+    tokens: list[str]  # M/S/D/I over the REACHED region only
+    mean_dev: float
+    frac_ins: float
+    frac_del: float
+    dp_score: float  # scoring.score(text, actual_ipa)["score"]
+    dev_rate: float  # (#S+#D+#I) / max(#expected tokens in reached region, 1)
+    n_expected: int  # expected tokens in the reached region
+    n_actual: int
+
+
+def extract_features(text: str, actual_ipa: str) -> Features:
+    """Deviation features for `actual_ipa` read against `text`. Text after
+    the reader's frontier is ignored (stopping early is not an accent).
+    Raises ValueError when the text has no scoreable words."""
+    from . import scoring  # local: scoring imports nothing from here
+
+    pairs, expected, actual, alts, last_tok = scoring.reached_region(text, actual_ipa)
+    tokens, mean_dev, frac_ins, frac_del = compute_deviation_features(
+        pairs, expected, actual, alts, scoring._positional_cost
     )
-    return tokens
-
-
-def deviation_only(tokens: list[str]) -> list[str]:
-    """Drop M: (match) tokens: identical across classes, they encode the
-    passage, not the accent, and drown out the S/D/I deviation signal."""
-    return [t for t in tokens if not t.startswith("M:")]
-
-
-def scalar_features(
-    tokens: list[str], mean_dev: float, frac_ins: float, frac_del: float
-) -> list[float]:
-    """Global sequence stats fed straight into the classifier head:
-    [mean_dev, frac_ins, frac_del, frac_sub]. Identical at train time
-    (train_proficiency.py) and runtime (ProficiencyClassifier)."""
-    n = max(len(tokens), 1)
-    frac_sub = sum(1 for t in tokens if t.startswith("S:")) / n
-    return [mean_dev, frac_ins, frac_del, frac_sub]
-
-
-def encode(tokens: list[str], vocab: dict[str, int]) -> list[int]:
-    ids = [vocab.get(t, UNK) for t in deviation_only(tokens)[:MAX_LEN]]
-    return ids or [PAD]
+    n_expected = last_tok + 1
+    n_dev = sum(1 for t in tokens if not t.startswith("M:"))
+    return Features(
+        tokens=tokens,
+        mean_dev=mean_dev,
+        frac_ins=frac_ins,
+        frac_del=frac_del,
+        dp_score=scoring.score(text, actual_ipa)["score"],
+        dev_rate=n_dev / max(n_expected, 1),
+        n_expected=n_expected,
+        n_actual=len(actual),
+    )
 
 
 _PROFICIENCY_TO_STRENGTH = {
@@ -158,16 +114,6 @@ _PROFICIENCY_TO_STRENGTH = {
     "moderate": ("moderate", 0.5),
     "strong-accent": ("strong", 1.0),
 }
-
-# Expected speechocean762 accuracy (0..10) per tier. These are the same centers
-# train_proficiency.py uses to evaluate the expected score against human
-# ratings (Pearson 0.55 per utterance, 0.79 per speaker passage).
-_TIER_ACCURACY_CENTERS = {
-    "near-native": 9.5,
-    "moderate": 7.8,
-    "strong-accent": 5.0,
-}
-
 
 def accuracy_to_tier(acc: float) -> str:
     """Same thresholds as train_proficiency.accuracy_to_label."""
@@ -178,69 +124,204 @@ def accuracy_to_tier(acc: float) -> str:
     return "strong-accent"
 
 
-class ProficiencyClassifier:
-    """Supervised Mandarin-accent-strength Transformer trained on
-    speechocean762 (all-Mandarin speakers) expert ratings."""
+_RATING_MAX = 10.0  # native target
+_RATING_MIN = 5.0  # "strong accent" saturates here
 
-    def __init__(self, path: str):
+
+def rating_to_strength(rating: float) -> float:
+    """Accent strength 0..1 as the inverse of the 0..10 rating:
+    10 -> 0.0 (native), 5 or below -> 1.0 (strong). Monotone in the rating,
+    so it always agrees with the tier."""
+    s = (_RATING_MAX - rating) / (_RATING_MAX - _RATING_MIN)
+    return round(min(max(s, 0.0), 1.0), 3)
+
+
+def rating_response(rating: float) -> dict:
+    """User-facing result from a 0..10 rating. Tier, strength level and
+    strength score all derive from the DISPLAYED (rounded) rating."""
+    r = round(float(rating), 1)
+    tier = accuracy_to_tier(r)
+    return {
+        "rating": {"score": r, "outOf": 10, "tier": tier},
+        "strength": {"level": _PROFICIENCY_TO_STRENGTH[tier][0], "score": rating_to_strength(r)},
+    }
+
+
+# --- v2: factorised-token rating regressor ---------------------------------
+
+N_SCALARS = 7  # see scalar_vector
+_TYPE_IDS = {"S": 0, "D": 1, "I": 2}
+NONE_PHONE = 2  # phone id for "no phone" (D has no actual, I has no expected)
+
+
+def parse_token(tok: str) -> tuple[int, str, str]:
+    """'S:e>a' -> (0, e, a); 'D:e' -> (1, e, ''); 'I:a' -> (2, '', a)."""
+    kind, _, body = tok.partition(":")
+    if kind == "S":
+        e, _, a = body.partition(">")
+        return 0, e, a
+    if kind == "D":
+        return 1, body, ""
+    return 2, "", body
+
+
+def scalar_vector(f: "Features") -> list[float]:
+    """[mean_dev, frac_ins, frac_del, frac_sub, dp_score, dev_rate, log1p(n_expected)]."""
+    n = max(len(f.tokens), 1)
+    frac_sub = sum(1 for t in f.tokens if t.startswith("S:")) / n
+    return [f.mean_dev, f.frac_ins, f.frac_del, frac_sub, f.dp_score, f.dev_rate,
+            math.log1p(f.n_expected)]
+
+
+class TokenEncoder:
+    """Deviation tokens -> (type, expected phone, actual phone, distance).
+    Type ids are shifted by one so 0 is padding."""
+
+    def __init__(self, phones: dict[str, int]):
+        self.phones = phones
+
+    @classmethod
+    def build(cls, token_lists, min_freq: int = 2) -> "TokenEncoder":
+        from collections import Counter
+
+        freq: Counter = Counter()
+        for toks in token_lists:
+            for t in toks:
+                if t.startswith("M:"):
+                    continue
+                _, e, a = parse_token(t)
+                freq.update(p for p in (e, a) if p)
+        phones = {"<pad>": PAD, "<unk>": UNK, "<none>": NONE_PHONE}
+        for p, c in sorted(freq.items(), key=lambda kv: (-kv[1], kv[0])):
+            if c >= min_freq:
+                phones[p] = len(phones)
+        return cls(phones)
+
+    def _pid(self, p: str) -> int:
+        return NONE_PHONE if not p else self.phones.get(p, UNK)
+
+    def encode(self, tokens: list[str]):
+        from . import scoring
+
+        rows = [parse_token(t) for t in tokens if not t.startswith("M:")][:MAX_LEN]
+        if not rows:
+            z = torch.zeros(1, dtype=torch.long)
+            return z, z.clone(), z.clone(), torch.zeros(1)
+        type_ids = torch.tensor([k + 1 for k, _, _ in rows], dtype=torch.long)
+        exp_ids = torch.tensor([self._pid(e) for _, e, _ in rows], dtype=torch.long)
+        act_ids = torch.tensor([self._pid(a) for _, _, a in rows], dtype=torch.long)
+        dist = torch.tensor(
+            [scoring._subst_cost(e, a) if k == 0 else 1.0 for k, e, a in rows],
+            dtype=torch.float32,
+        )
+        return type_ids, exp_ids, act_ids, dist
+
+
+def collate_encoded(items):
+    """List of TokenEncoder.encode outputs -> right-padded batch tensors."""
+    n = max(len(it[0]) for it in items)
+    out = [torch.zeros((len(items), n), dtype=torch.long) for _ in range(3)]
+    dist = torch.zeros((len(items), n))
+    for i, (t, e, a, d) in enumerate(items):
+        out[0][i, : len(t)] = t
+        out[1][i, : len(e)] = e
+        out[2][i, : len(a)] = a
+        dist[i, : len(d)] = d
+    return out[0], out[1], out[2], dist
+
+
+class RatingNet(nn.Module):
+    """Factorised token embedding (type + expected + actual + distance) ->
+    2-layer transformer -> attention pooling -> [pooled, scalars] -> 0..10."""
+
+    def __init__(self, n_phones: int, n_scalars: int = N_SCALARS, d_model: int = 128,
+                 nhead: int = 4, num_layers: int = 2, dim_ff: int = 256, dropout: float = 0.2):
+        super().__init__()
+        self.type_emb = nn.Embedding(4, d_model, padding_idx=PAD)
+        self.exp_emb = nn.Embedding(n_phones, d_model, padding_idx=PAD)
+        self.act_emb = nn.Embedding(n_phones, d_model, padding_idx=PAD)
+        self.dist_proj = nn.Linear(1, d_model)
+        self.pos = nn.Embedding(MAX_LEN, d_model)
+        layer = nn.TransformerEncoderLayer(d_model, nhead, dim_ff, dropout,
+                                           batch_first=True, norm_first=True)
+        self.encoder = nn.TransformerEncoder(layer, num_layers, enable_nested_tensor=False)
+        self.attn = nn.Linear(d_model, 1)
+        self.scalar_norm = nn.LayerNorm(n_scalars)
+        self.head = nn.Sequential(
+            nn.Dropout(dropout), nn.Linear(d_model + n_scalars, d_model), nn.GELU(),
+            nn.Linear(d_model, 1),
+        )
+
+    def forward(self, type_ids, exp_ids, act_ids, dist, scalars) -> torch.Tensor:
+        mask = type_ids == PAD  # True = padding
+        no_tok = mask.all(dim=1)
+        safe = mask.clone()
+        safe[no_tok, 0] = False  # avoid all-masked rows (NaN); zeroed below
+        pos = torch.arange(type_ids.size(1), device=type_ids.device).clamp(max=MAX_LEN - 1)
+        x = (self.type_emb(type_ids) + self.exp_emb(exp_ids) + self.act_emb(act_ids)
+             + self.dist_proj(dist.unsqueeze(-1)) + self.pos(pos))
+        x = self.encoder(x, src_key_padding_mask=safe)
+        w = self.attn(x).squeeze(-1).masked_fill(safe, float("-inf"))
+        pooled = (torch.softmax(w, dim=1).unsqueeze(-1) * x).sum(dim=1)
+        pooled = pooled.masked_fill(no_tok.unsqueeze(-1), 0.0)
+        h = torch.cat([pooled, self.scalar_norm(scalars)], dim=1)
+        return 10.0 * torch.sigmoid(self.head(h).squeeze(-1))
+
+
+class RatingEnsemble:
+    """Mean of several RatingNets sharing one TokenEncoder."""
+
+    FORMAT = 2
+
+    def __init__(self, encoder: TokenEncoder, members: list[RatingNet], min_phonemes: int,
+                 config: dict | None = None):
+        self.encoder = encoder
+        self.members = members
+        self.min_phonemes = min_phonemes
+        self.config = config or {}
+
+    @torch.inference_mode()
+    def predict(self, f: "Features") -> float:
+        batch = collate_encoded([self.encoder.encode(f.tokens)])
+        sc = torch.tensor([scalar_vector(f)], dtype=torch.float32)
+        return float(sum(float(m(*batch, sc)[0]) for m in self.members) / len(self.members))
+
+    def save(self, path: str, eval_metrics: dict | None = None) -> None:
+        torch.save({
+            "format": self.FORMAT,
+            "phones": self.encoder.phones,
+            "config": self.config,
+            "members": [m.state_dict() for m in self.members],
+            "min_phonemes": self.min_phonemes,
+            "eval_metrics": eval_metrics or {},
+        }, path)
+
+    @classmethod
+    def load(cls, path: str) -> "RatingEnsemble":
         ckpt = torch.load(path, map_location="cpu", weights_only=False)
-        self.vocab: dict[str, int] = ckpt["vocab"]
-        self.labels: list[str] = ckpt["labels"]
-        cfg = ckpt["config"]
-        self.model = AccentNet(len(self.vocab), len(self.labels), **cfg)
-        self.model.load_state_dict(ckpt["state_dict"])
-        self.model.eval()
-
-    @torch.no_grad()
-    def classify_tokens(
-        self, tokens: list[str], mean_dev: float, frac_ins: float, frac_del: float
-    ) -> dict:
-        ids = torch.tensor([encode(tokens, self.vocab)])
-        scalars = torch.tensor([scalar_features(tokens, mean_dev, frac_ins, frac_del)])
-        probs = torch.softmax(self.model(ids, scalars), dim=-1)[0]
-        prob_map = {
-            label: round(float(probs[i]), 4) for i, label in enumerate(self.labels)
-        }
-        top_idx = int(probs.argmax().item())
-        top_label = self.labels[top_idx]
-        strength_level, _ = _PROFICIENCY_TO_STRENGTH.get(top_label, ("moderate", 0.5))
-        # Expected severity score across the ordered tiers in 0..1.
-        severity = sum(
-            float(probs[i]) * _PROFICIENCY_TO_STRENGTH.get(label, ("moderate", 0.5))[1]
-            for i, label in enumerate(self.labels)
-        )
-        # Predicted speechocean762-style accuracy rating, 0..10: probability-
-        # weighted tier centers. The tier label is derived from this number so
-        # the two never disagree on screen.
-        rating = sum(
-            float(probs[i]) * _TIER_ACCURACY_CENTERS.get(label, 7.8)
-            for i, label in enumerate(self.labels)
-        )
-        return {
-            "rating": {
-                "score": round(rating, 1),
-                "outOf": 10,
-                "tier": accuracy_to_tier(rating),
-            },
-            "strength": {"level": strength_level, "score": round(severity, 3)},
-            "proficiency": {
-                "level": top_label,
-                "confidence": round(float(probs[top_idx]), 4),
-                "probabilities": prob_map,
-            },
-        }
+        if ckpt.get("format") != cls.FORMAT:
+            raise ValueError(f"{path}: not a format-{cls.FORMAT} proficiency checkpoint")
+        enc = TokenEncoder(ckpt["phones"])
+        members = []
+        for sd in ckpt["members"]:
+            m = RatingNet(len(enc.phones), **ckpt["config"])
+            m.load_state_dict(sd)
+            members.append(m.eval())
+        return cls(enc, members, ckpt["min_phonemes"], ckpt["config"])
 
 
 _lock = threading.Lock()
-_proficiency_classifier: ProficiencyClassifier | None = None
+_proficiency_classifier: "RatingEnsemble | None" = None
 
 
-def get_proficiency_classifier() -> ProficiencyClassifier | None:
-    """Lazy-load the speechocean762 proficiency checkpoint if present."""
+def get_proficiency_classifier() -> "RatingEnsemble | None":
+    """Lazy-load the v2 proficiency checkpoint; None when it is missing or not
+    format 2 (the endpoints then report 503 and the app hides the card)."""
     global _proficiency_classifier
     with _lock:
-        if _proficiency_classifier is None and os.path.exists(
-            PROFICIENCY_CHECKPOINT_PATH
-        ):
-            _proficiency_classifier = ProficiencyClassifier(PROFICIENCY_CHECKPOINT_PATH)
+        if _proficiency_classifier is None and os.path.exists(PROFICIENCY_CHECKPOINT_PATH):
+            try:
+                _proficiency_classifier = RatingEnsemble.load(PROFICIENCY_CHECKPOINT_PATH)
+            except ValueError as exc:
+                print(f"proficiency model unavailable: {exc}", flush=True)
     return _proficiency_classifier
