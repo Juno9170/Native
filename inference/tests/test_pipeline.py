@@ -93,6 +93,17 @@ class TestAccentAndScoring(unittest.TestCase):
         self.assertLessEqual(f.n_expected, n_first8 + len(word_tokens[8]))
         self.assertLess(f.dev_rate, 0.1)
 
+    def test_features_ignore_edge_sounds(self) -> None:
+        # A breath/click before or after the reading is not pronunciation;
+        # an extra sound inside the passage still is.
+        ipa = self._ipa_of_first(self.PASSAGE20, 20)
+        clean = accent.extract_features(self.PASSAGE20, ipa)
+        edged = accent.extract_features(self.PASSAGE20, "h ʌ " + ipa + " h")
+        self.assertEqual(edged, clean)
+        toks = ipa.split()
+        inner = " ".join(toks[:10] + ["ə"] + toks[10:])
+        self.assertGreater(accent.extract_features(self.PASSAGE20, inner).frac_ins, 0)
+
     def test_features_silence(self) -> None:
         f = accent.extract_features(self.PASSAGE20, "")
         self.assertEqual(f.n_actual, 0)

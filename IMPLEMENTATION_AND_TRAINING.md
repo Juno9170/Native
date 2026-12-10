@@ -77,8 +77,9 @@ region only** (the same fitting alignment the scorer uses), so stopping early
 is not read as deleting the unread words. It emits deviation tokens
 (`S:e>a`, `D:`, `I:`; matches are kept as `M:` for context) and seven scalars:
 mean phoneme deviation, insertion/deletion/substitution fractions, the DP
-score, the deviation rate and log length. Training and the live service call
-the same function, and training transcripts use the runtime's denoise setting.
+score, the deviation rate and log length. Sounds before the first or after the last
+aligned phoneme (breaths, clicks, "uh") are dropped. Training and the live
+service call the same function, and training transcripts use the runtime's denoise setting.
 
 `/classify-accent` and `/proficiency` both return `{rating, strength}`:
 `rating.score` is 0–10 (one decimal), `rating.tier` is derived from it
@@ -123,16 +124,16 @@ is not a shortcut.
 
 | Metric | v1 | v2 clean | v2 augmented |
 | --- | ---: | ---: | ---: |
-| Learner utterances: Pearson vs. experts | 0.551 | **0.599** | 0.569 |
-| Learner utterances: MAE (0–10) | – | 1.06 | 1.08 |
-| Learner utterances: tier accuracy | 0.560 | 0.590 | 0.564 |
-| Learner passages: Pearson | 0.787 | **0.850** | 0.847 |
-| Learner passages: tier accuracy | 0.840 | 0.832 | 0.860 |
-| Native TTS rated ≥ 9 | – | 94.8% | 91.3% |
-| Native LibriSpeech rated ≥ 9 | – | 97.1% | 94.9% |
+| Learner utterances: Pearson vs. experts | 0.551 | **0.599** | 0.561 |
+| Learner utterances: MAE (0–10) | – | 1.06 | 1.09 |
+| Learner utterances: tier accuracy | 0.560 | 0.594 | 0.569 |
+| Learner passages: Pearson | 0.787 | **0.855** | 0.841 |
+| Learner passages: tier accuracy | 0.840 | 0.824 | 0.848 |
+| Native TTS rated ≥ 9 | – | 96.0% | 91.3% |
+| Native LibriSpeech rated ≥ 9 | – | 97.3% | 94.8% |
 | Native SAA rated ≥ 9 | – | 99.1% | 99.1% |
 
-The raw DP-score baseline reaches Pearson 0.475 (utterances) / 0.800
+The raw DP-score baseline reaches Pearson 0.483 (utterances) / 0.807
 (passages), so the model adds real signal. All pass-bar checks hold
 (utterance Pearson > 0.55 and > DP score; passage ≥ 0.79; augmented within
 0.05 of clean; every native source ≥ 85% at ≥ 9).

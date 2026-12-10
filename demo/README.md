@@ -12,17 +12,17 @@ play the clip.
 
 | # | File | Type this sentence | Expert | Model | Noisy | Tier |
 |---|------|--------------------|-------:|------:|------:|------|
-| 1 | `clips/1-strong-expert4.0-096010002.wav` | He put down his stern and looked again. | 4.0 | 4.0 | 4.3 / 4.0 | strong accent |
-| 2 | `clips/2-strong-expert5.0-007360006.wav` | He's just being himself and that's all we need | 5.0 | 5.5 | 4.9 / 5.6 | strong accent |
-| 3 | `clips/3-moderate-expert8.0-054280062.wav` | But at present there are things which must be done | 8.0 | 8.2 | 8.2 / 8.2 | moderate |
+| 1 | `clips/1-strong-expert4.0-096010002.wav` | He put down his stern and looked again. | 4.0 | 3.6 | 3.8 / 3.4 | strong accent |
+| 2 | `clips/2-strong-expert5.0-007360006.wav` | He's just being himself and that's all we need | 5.0 | 4.7 | 4.6 / 7.2 | strong accent (unstable when played aloud — see below) |
+| 3 | `clips/3-moderate-expert8.0-054280062.wav` | But at present there are things which must be done | 8.0 | 8.4 | 8.4 / 8.4 | moderate |
 | 4 | `clips/4-nearnative-expert10.0-014200087.wav` | The defendants also would have to sign the statement | 10.0 | 10.0 | 10.0 / 9.9 | near-native |
 
 Backups, in case one misbehaves live:
 
 | File | Type this sentence | Expert | Model | Noisy |
 |------|--------------------|-------:|------:|------:|
-| `clips/backup/strong-expert5.0-096400008.wav` | Death should be veiled, the grave should have its reserve. | 5.0 | 4.6 | 4.6 / 4.4 |
-| `clips/backup/moderate-expert8.0-024410110.wav` | He would reach back and get a little something extra | 8.0 | 7.9 | 7.9 / 7.9 |
+| `clips/backup/strong-expert5.0-096400008.wav` | Death should be veiled, the grave should have its reserve. | 5.0 | 4.0 | 4.0 / 4.4 |
+| `clips/backup/moderate-expert8.0-024410110.wav` | He would reach back and get a little something extra | 8.0 | 8.0 | 8.0 / 7.9 |
 | `clips/backup/nearnative-expert10.0-029170309.wav` | He had never had an attendant for his own person | 10.0 | 10.0 | 10.0 / 10.0 |
 
 ## Suggested flow
@@ -36,7 +36,9 @@ Backups, in case one misbehaves live:
 ## How the clips were picked (be upfront about this)
 
 They were picked, not random. The model is within about 0.6 points of the
-expert on the clean clip, and every noisy version lands in the same tier. Across
+expert on the clean clip. Clip 1 stayed in the strong tier across 10 simulated
+playback conditions (3.4–4.3). Clip 2 did not (5.5–7.7, often "moderate"), so
+prefer clip 1 or the backup strong clip when playing audio aloud. Across
 all 2,500 held-out learner sentences, the model's agreement with the experts is
 Pearson 0.60 per sentence (about ±1 point on average) and 0.85 for longer
 passages. See `IMPLEMENTATION_AND_TRAINING.md`.

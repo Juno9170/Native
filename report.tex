@@ -48,7 +48,7 @@ Each group member made a significant contribution to the project, and the group'
 
 \section{Background and Motivation}
 
-Pronunciation is a difficult part of learning a second language because a learner may hear that a word sounded different without knowing which speech sounds caused the difference. Human tutoring can give detailed feedback, but it is not always accessible or affordable. Native explores an automated practice aid: a learner enters an English passage, reads it aloud, and receives an IPA-like transcription, an overall pronunciation similarity score, and word-level feedback against a General American reference pronunciation.
+Pronunciation is a difficult part of learning a second language because a learner may hear that a word sounded different without knowing which speech sounds caused the difference. Human tutoring can give detailed feedback, but it is not always accessible or affordable. Native explores an automated practice aid: a learner enters an English passage, reads it aloud, and receives an IPA-like transcription, an overall pronunciation similarity score, a predicted 0--10 pronunciation rating with a Mandarin-accent strength estimate, and word-level feedback against a General American reference pronunciation.
 
 The task is not simply to recognize words. A conventional speech recognizer may return the intended sentence even when individual sounds differ. Native instead compares phoneme sequences: an expected sequence generated from text and a sequence inferred from audio. It aims to make this comparison interpretable enough to help a learner identify where a pronunciation diverged, while supporting normal connected speech and readers who stop before completing the passage.
 
@@ -72,7 +72,7 @@ To compare what a learner said against the expected pronunciation, the system al
 
 Scores are normalized to 0--1 (displayed as a percentage), with 1 representing a close phoneme-sequence match. They are algorithmic similarity scores, not calibrated probabilities, automatic speech recognition (ASR) accuracy, or human grades.
 
-Because SpeechOcean762 contains only Mandarin-speaking learners, the system does not identify \emph{which} accent is spoken; it assumes a Mandarin speaker and estimates how strong the accent is. (An earlier 29-label Speech Accent Archive accent-type classifier was removed for this reason.) The accent model reuses the scorer's alignment, restricted to the region the speaker actually reached, and converts it into a token sequence: each aligned position becomes a match, substitution (with expected and recognized phonemes), deletion, or insertion token carrying its PanPhon distance. Seven summary values accompany the sequence: mean phoneme deviation, insertion, deletion, and substitution fractions, the alignment score, the deviation rate, and log length. Training and the live service call the same feature-extraction function, and training transcripts are produced with the same denoising setting the live service uses, so the model sees the same inputs in both settings.
+Because SpeechOcean762 contains only Mandarin-speaking learners, the system does not identify \emph{which} accent is spoken; it assumes a Mandarin speaker and estimates how strong the accent is. (An earlier 29-label Speech Accent Archive accent-type classifier was removed for this reason.) The accent model reuses the scorer's alignment, restricted to the region the speaker actually reached, and converts it into a token sequence: each aligned position becomes a match, substitution (with expected and recognized phonemes), deletion, or insertion token carrying its PanPhon distance. Seven summary values accompany the sequence: mean phoneme deviation, insertion, deletion, and substitution fractions, the alignment score, the deviation rate, and log length. Sounds recognized before the first or after the last aligned phoneme (breaths, clicks, hesitations) are discarded, since they are not pronunciation. Training and the live service call the same feature-extraction function, and training transcripts are produced with the same denoising setting the live service uses, so the model sees the same inputs in both settings.
 
 The model regresses SpeechOcean762's five-expert sentence accuracy (0--10) directly. Each token is embedded as the sum of type, expected-phoneme, recognized-phoneme, distance, and position embeddings; two pre-norm Transformer encoder layers and attention pooling summarize the sequence, which is concatenated with the layer-normalized summary values and passed to a small multilayer perceptron whose output is $10\cdot\sigma(\cdot)$. It is trained from scratch with a Huber loss, and three independently seeded models are averaged at inference. The rounded rating determines every displayed field: the tier (near-native at least 9.0, moderate at least 7.0, otherwise strong-accent) and an accent-strength value $(10 - y)/5$, where $y$ is the rating, clipped to $[0, 1]$, so the interface cannot show contradictory results. The rating is a model estimate, not a verified nationality judgment or a calibrated probability.
 
@@ -92,7 +92,7 @@ We evaluate the pronunciation scorer by comparing its overall and word-level out
 
 \subsection{Qualitative Results}
 
-The completed application supports passages of up to 200 words, microphone recording, streamed transcription updates, live reading-position feedback, and a final results view with overall and per-word scores and expected-versus-recognized IPA. Its alignment logic explicitly accounts for partial readings and common reduced function-word pronunciations. The accent-strength rating is an optional service output; a model failure does not block the pronunciation result. In spot checks against the live service, a native-like transcription of a test sentence was rated 9.8, a mildly accented version 8.5, and a strongly accented version 6.1, while a native reader who stopped halfway was still rated 9.8.
+The completed application supports passages of up to 200 words, microphone recording, streamed transcription updates, live reading-position feedback, and a final results view with overall and per-word scores and expected-versus-recognized IPA. Its alignment logic explicitly accounts for partial readings and common reduced function-word pronunciations. The accent-strength rating is an optional service output; a model failure does not block the pronunciation result. In spot checks against the live service with hand-constructed transcriptions of one test sentence, a native-like transcription was rated 9.7, a version with many consonant and vowel substitutions 6.4, and a native reader who stopped halfway 9.8; on another sentence, a single ``th'' to ``z'' substitution lowered the rating from 9.8 to 8.7. These are illustrations, not evaluations.
 
 \subsection{Quantitative Results}
 
@@ -116,7 +116,7 @@ On the saved SpeechOcean762 held-out test report, the pronunciation similarity s
     \footnotesize\textit{Note.} Scores are scaled to match the 0--10 human rating scale. MAE = mean absolute error; RMSE = root mean squared error.
 \end{table}
 
-The accent model's held-out results on learners are shown in Table~\ref{tab:proficiency}. It outperforms both the raw alignment-score baseline and our earlier three-tier classifier, which reached Pearson 0.5512 on utterances and 0.7868 on passages. Adding noise and microphone distortion lowers utterance Pearson by only 0.03. Longer speaker passages score better than isolated utterances; passage-level results are aggregated from the same 125 held-out speakers, so they are not an independent replication or evidence that a short live sample will perform similarly.
+The accent model's held-out results on learners are shown in Table~\ref{tab:proficiency}. It outperforms both the raw alignment-score baseline and our earlier three-tier classifier, which reached Pearson 0.5512 on utterances and 0.7868 on passages. Adding noise and microphone distortion lowers utterance Pearson by only 0.04. Longer speaker passages score better than isolated utterances; passage-level results are aggregated from the same 125 held-out speakers, so they are not an independent replication or evidence that a short live sample will perform similarly.
 
 \begin{table}[htbp]
     \caption{Accent-Strength Model Held-Out Evaluation on SpeechOcean762 Learners}
@@ -126,15 +126,15 @@ The accent model's held-out results on learners are shown in Table~\ref{tab:prof
         \toprule
         Evaluation Unit & $n$ & Pearson $r$ & Spearman $\rho$ & MAE & Tier Acc. & Baseline $r$ \\
         \midrule
-        Utterances, clean       & 2,500 & 0.5988 & 0.5811 & 1.0596 & 0.5900 & 0.4751 \\
-        Utterances, augmented   & 5,000 & 0.5694 & 0.5557 & 1.0849 & 0.5638 & 0.4405 \\
-        Passages, clean         & 125   & 0.8500 & 0.8777 & 0.4891 & 0.8320 & 0.7995 \\
-        Passages, augmented     & 250   & 0.8466 & 0.8627 & 0.4695 & 0.8600 & 0.7898 \\
+        Utterances, clean       & 2,500 & 0.5991 & 0.5767 & 1.0607 & 0.5944 & 0.4831 \\
+        Utterances, augmented   & 5,000 & 0.5608 & 0.5488 & 1.0935 & 0.5688 & 0.4448 \\
+        Passages, clean         & 125   & 0.8545 & 0.8787 & 0.4667 & 0.8240 & 0.8074 \\
+        Passages, augmented     & 250   & 0.8408 & 0.8674 & 0.4711 & 0.8480 & 0.7972 \\
         \bottomrule
     \end{tabularx}
 
     \smallskip
-    \footnotesize\textit{Note.} Ratings are on the 0--10 expert scale. Baseline $r$ is the Pearson correlation of the raw alignment score. Tier macro-F1 is 0.5816 (utterances) and 0.7440 (passages) on clean audio; always predicting the majority tier gives accuracies of 0.5372 and 0.7120. Passages concatenate each held-out speaker's utterances.
+    \footnotesize\textit{Note.} Ratings are on the 0--10 expert scale. Baseline $r$ is the Pearson correlation of the raw alignment score on the same transcripts, so it differs slightly from Table~\ref{tab:scorer}, which comes from a separate evaluation run. Tier macro-F1 is 0.5840 (utterances) and 0.7445 (passages) on clean audio; always predicting the majority tier gives accuracies of 0.5372 and 0.7120. Passages concatenate each held-out speaker's utterances.
 \end{table}
 
 Table~\ref{tab:natives} reports how often held-out native speech is rated near-native. Every source clears the 85\% bar on both clean and augmented audio, and every criterion set in advance is met. The length analysis set the minimum to 10 recognized phonemes.
@@ -147,8 +147,8 @@ Table~\ref{tab:natives} reports how often held-out native speech is rated near-n
         \toprule
         Native Source & $n$ (clean) & Clean & Augmented & Mean Rating (clean) \\
         \midrule
-        Piper text-to-speech (held-out voices) & 552 & 94.8\% & 91.3\% & 9.78 \\
-        LibriSpeech (held-out speakers)        & 910 & 97.1\% & 94.9\% & 9.82 \\
+        Piper text-to-speech (held-out voices) & 552 & 96.0\% & 91.3\% & 9.76 \\
+        LibriSpeech (held-out speakers)        & 910 & 97.3\% & 94.8\% & 9.81 \\
         Speech Accent Archive (held-out speakers) & 116 & 99.1\% & 99.1\% & 9.97 \\
         \bottomrule
     \end{tabularx}

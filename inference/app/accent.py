@@ -92,6 +92,16 @@ def extract_features(text: str, actual_ipa: str) -> Features:
     from . import scoring  # local: scoring imports nothing from here
 
     pairs, expected, actual, alts, last_tok = scoring.reached_region(text, actual_ipa)
+
+    # Insertions before the first or after the last expected phoneme are
+    # breaths, clicks or "uh"s around the reading, not pronunciation. Native
+    # training clips have clean edges, so leaving them in taught the model
+    # that one stray sound means "learner" (a perfect read + one edge sound
+    # dropped 9.8 -> 8.9). Drop them and re-align the trimmed transcript.
+    anchored = [a for e, a in pairs if e is not None and a is not None]
+    if anchored and (min(anchored) > 0 or max(anchored) < len(actual) - 1):
+        return extract_features(text, " ".join(actual[min(anchored):max(anchored) + 1]))
+
     tokens, mean_dev, frac_ins, frac_del = compute_deviation_features(
         pairs, expected, actual, alts, scoring._positional_cost
     )
